@@ -4,7 +4,15 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # github-actions は semver-*-days に対応しない (canon: facts/dependabot/cooldown-semver-keys-per-ecosystem)。
+    cooldown:
+      default-days: 7
   - package-ecosystem: deno
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
+      semver-major-days: 30
+      semver-minor-days: 7
+      semver-patch-days: 3
