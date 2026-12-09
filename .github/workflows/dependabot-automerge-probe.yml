@@ -1,0 +1,52 @@
+# 一時的な実測用。この PR の中で消す。
+name: dependabot-automerge-probe
+
+on: pull_request
+
+permissions: {}
+
+jobs:
+  # 再利用ワークフローの経路 (job.workflow_sha の checkout、deno の許可、入力の受け渡し) を、merge に届かない入力で回す。
+  reusable:
+    permissions:
+      contents: write
+      pull-requests: read
+      checks: read
+      statuses: read
+      actions: read
+    uses: ./.github/workflows/dependabot-automerge.yml
+    with:
+      cooldown-days: 3650
+      required-workflows: |
+        no-such-workflow
+      exclude: |
+        fast-check
+        markdown-it
+        ajv
+  # 判定の全部の段 (check・レジストリ) を、書けない token で回す。merge に届けば 403 で失敗になる。
+  readonly:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+      statuses: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
+        with:
+          deno-version: v2.x
+      - run: >-
+          deno run --frozen --no-prompt
+          --allow-net=api.github.com,registry.npmjs.org,pypi.org,jsr.io,hub.docker.com
+          --allow-env=GITHUB_REPOSITORY,GITHUB_TOKEN,GITHUB_STEP_SUMMARY,AUTOMERGE_REQUIRED_WORKFLOWS,AUTOMERGE_COOLDOWN_DAYS,AUTOMERGE_EXCLUDE,DEPENDABOT_AUTOMERGE_TEST_ORIGIN
+          "--allow-read=$GITHUB_STEP_SUMMARY" "--allow-write=$GITHUB_STEP_SUMMARY"
+          dependabot-automerge/main.ts
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          AUTOMERGE_REQUIRED_WORKFLOWS: verify
+          AUTOMERGE_COOLDOWN_DAYS: 7
+          AUTOMERGE_EXCLUDE: ""
