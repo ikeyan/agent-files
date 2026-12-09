@@ -13,6 +13,7 @@
  *   5. 各依存の対象の版が、レジストリの公開日時で AUTOMERGE_COOLDOWN_DAYS 日以上前。Dependabot の cooldown は security update に効かない (canon: facts/dependabot/cooldown-exempts-security-updates) ので、ここで確かめる。
  *   6. 同じ major の中に、対象より新しく、公開から AUTOMERGE_COOLDOWN_DAYS 日経っていない版が無い (新しい版が、対象の版の不具合を直したものかもしれない)。
  *   7. draft でなく、`no-automerge` ラベルが無く、依存の名前が AUTOMERGE_EXCLUDE に無く、mergeable が true。
+ * merge の直前に PR を読み直し、閉じた・head が変わった・draft になった・`no-automerge` ラベルが付いた・mergeable が true でない、のどれかなら見送る。
  * merge は `PUT pulls/{n}/merge` に判定した head の sha を付ける。判定の後に head が変われば GitHub が拒む。
  *
  * ecosystem (head のブランチ名 `dependabot/<ecosystem>/…` の 2 つ目の成分)・変わってよいファイル (パスの最後の名前)・公開日時を読むレジストリ:
@@ -465,14 +466,19 @@ const bot = "dependabot[bot]";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** PR を判定し、条件を全部満たせば merge する。返すのは見送りの理由 (空なら merge した)。 */
+/** 人が merge を止める印 (draft・`no-automerge` ラベル)。一覧の時点と merge の直前の 2 回読む: 判定の間 (レジストリの問い合わせ・前の PR の処理) に付けた印も効く。 */
+function optOut(pr: Json, reasons: string[]) {
+  if (pr.draft !== false) reasons.push("draft: draft");
+  if (!Array.isArray(pr.labels) || pr.labels.some((l: Json) => l?.name === "no-automerge")) reasons.push("label: no-automerge ラベルがある");
+}
+
 async function evaluate(pr: Json): Promise<string[]> {
   const reasons: string[] = [];
   const n = pr.number, sha = pr.head?.sha;
   if (!Number.isSafeInteger(n) || typeof sha !== "string" || !/^[0-9a-f]{40}$/.test(sha)) throw new HttpError("PR の number か head.sha が読めない");
 
   // API を足さずに決まる条件と、変わった中身の条件。
-  if (pr.draft !== false) reasons.push("draft: draft");
-  if (!Array.isArray(pr.labels) || pr.labels.some((l: Json) => l?.name === "no-automerge")) reasons.push("label: no-automerge ラベルがある");
+  optOut(pr, reasons);
   if (pr.head.repo?.full_name !== cfg.repo) reasons.push("fork: head が別のリポにある");
   const commits = await repoPages(`/pulls/${n}/commits`);
   const c = commits[0];
@@ -499,6 +505,8 @@ async function evaluate(pr: Json): Promise<string[]> {
     await sleep(2000);
   }
   if (fresh.state !== "open" || fresh.head?.sha !== sha) return ["changed: 判定の間に PR が閉じたか、head が変わった"];
+  optOut(fresh, reasons);
+  if (reasons.length) return reasons;
   if (fresh.mergeable !== true) return [fresh.mergeable === false ? "conflict: base と衝突している" : "conflict: mergeable が決まらない (GitHub が計算中)"];
 
   const path = `/repos/${cfg.repo}/pulls/${n}/merge`;
