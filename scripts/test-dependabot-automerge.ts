@@ -1,0 +1,640 @@
+/**
+ * test-dependabot-automerge.ts — dependabot-automerge/main.ts を、偽の GitHub とレジストリ (127.0.0.1 の空きポートの 1 つのサーバー) を相手に回し、merge するか・見送りの理由・送った要求を検査する。verify.sh から呼ぶ。
+ *
+ * 偽のサーバーは main.ts が呼ぶ経路だけを持つ。main.ts は DEPENDABOT_AUTOMERGE_TEST_ORIGIN で `<origin>/<検査の id>/<host>/<path>` へ問い合わせ、サーバーは検査ごとの世界 (World) から応える。応答の形は実物から写した (main.ts の先頭の「外部の契約の出典」)。
+ *
+ * 検査すること:
+ * - 変異の表 (mutations) の全部を、当てはまる ecosystem の全部に 1 つずつ当てる (有限なので列挙する)。期待は下の性質と同じ。
+ * - 性質 (fast-check): 条件を全部満たす PR (ecosystem ごとの土台) に、「見送りになる変異」を 0〜3 個と「結果を変えない変異」を重ねる。
+ *   - 見送りになる変異が 0 個なら、merge した行が出て、`PUT pulls/<n>/merge` が `{merge_method: "squash", sha: <head>}` でちょうど 1 回届き、exit 0。
+ *   - 1 個以上なら、見送りの行が出て、理由の分類 (行頭の `<分類>:`) は 1 つ以上で、全部が重ねた変異の分類のどれか。PUT は、merge の直前まで通る変異 (GitHub が merge を拒む) だけのとき 1 回、他は 0 回。exit 0。
+ *   - どの場合も、GET と上の PUT の他の要求が無く、Authorization は api.github.com にだけ付き、Dependabot のものでない PR の行は出ない。
+ * - 例: 性質の生成器に入れていない形 (下の examples)。レジストリや GitHub の 500 は「失敗」の行と exit 1 になり、他の PR は続ける。環境変数の誤りは exit 2。
+ * 時刻は実時刻で、公開日時は「cooldown の境から 2 時間以上離れた」値だけを作る (境ちょうどは検査しない)。
+ * mergeable が null の間の 2 秒の待ちは実際に待つ (待つ例は 2 つ)。
+ *
+ * このスクリプトの入力と環境の定義域:
+ * - 引数は取らない。渡されれば理由を出して落ちる。
+ * - 読む環境変数: PATH (deno)・TMPDIR (未設定か空なら /tmp)・HOME と DENO_DIR (deno の cache の場所。子の deno に渡す)・AUTOMERGE_RUNS (性質の試行数。既定 30。1〜10000 の整数)・FC_SEED (再現する seed。32 ビットの符号付き整数)。
+ * - main.ts の依存 (@std/yaml) が deno の cache に無ければ、子の deno が jsr.io から取る。
+ * - 後始末: 一時ディレクトリ (サマリーのファイル) は終わったときに消す。SIGINT・SIGTERM では子に SIGTERM を送り、終わりを待ってから消す。偽のサーバーは自分のプロセスの中にあり、終われば止まる。
+ *
+ * 並行の検査が共有する、変わりうる状態: 偽のサーバーの世界の表 (検査の id が鍵。検査は自分の id だけを読み書きする) と deno の cache。
+ */
+import fc from "fast-check";
+
+const self = "test-dependabot-automerge.ts";
+const here = decodeURIComponent(new URL("..", import.meta.url).pathname).replace(/\/$/, "");
+const dec = new TextDecoder();
+
+if (Deno.args.length) {
+  console.error(`${self}: 引数は取らない (${Deno.args.join(" ")})`);
+  Deno.exit(1);
+}
+const intEnv = (name: string, min: number, max: number): number | undefined => {
+  const raw = Deno.env.get(name);
+  if (raw === undefined) return undefined;
+  const n = Number(raw);
+  if (!/^-?(0|[1-9][0-9]*)$/.test(raw) || n < min || n > max) {
+    console.error(`${self}: ${name} は ${min}〜${max} の整数: ${raw}`);
+    Deno.exit(1);
+  }
+  return n;
+};
+const numRuns = intEnv("AUTOMERGE_RUNS", 1, 10000) ?? 30;
+const seed = intEnv("FC_SEED", -2147483648, 2147483647);
+
+const tmp = await Deno.makeTempDir({ dir: Deno.env.get("TMPDIR") || "/tmp", prefix: "dependabot-automerge-test." });
+const cleanup = () => {
+  try {
+    Deno.removeSync(tmp, { recursive: true });
+  } catch (e) {
+    if (!(e instanceof Deno.errors.NotFound)) throw e;
+  }
+};
+addEventListener("unload", cleanup);
+addEventListener("unhandledrejection", cleanup);
+const children = new Set<Deno.ChildProcess>();
+let interrupted = false;
+const interrupt = async (code: number) => {
+  if (interrupted) return;
+  interrupted = true;
+  for (const c of children) {
+    try {
+      c.kill("SIGTERM");
+    } catch (e) {
+      // 既に終わっている
+      if (!(e instanceof TypeError || e instanceof Deno.errors.NotFound)) throw e;
+    }
+  }
+  await Promise.allSettled([...children].map((c) => c.status));
+  Deno.exit(code);
+};
+Deno.addSignalListener("SIGINT", () => interrupt(130));
+Deno.addSignalListener("SIGTERM", () => interrupt(143));
+
+// ---- 世界 ----
+
+const REPO = "o/r";
+const TOKEN = "test-token";
+const BOT = "dependabot[bot]";
+const HOUR = 3_600_000;
+const now = Date.now();
+const iso = (ms: number) => new Date(ms).toISOString();
+
+type Kind = "npm" | "bun" | "uv" | "pip" | "deno-npm" | "deno-jsr" | "actions" | "docker" | "compose";
+type Registry = "npm" | "pypi" | "jsr" | "actions" | "docker";
+const registryOf: Record<Kind, Registry> = { npm: "npm", bun: "npm", uv: "pypi", pip: "pypi", "deno-npm": "npm", "deno-jsr": "jsr", actions: "actions", docker: "docker", compose: "docker" };
+
+interface Ver {
+  version: string;
+  /** 公開日時 (ms)。 */
+  at: number;
+  /** yanked (pypi・jsr)・prerelease の印 (actions)。 */
+  inactive?: boolean;
+}
+interface Pr {
+  kind: Kind;
+  number: number;
+  ref: string;
+  sha: string;
+  draft: boolean;
+  labels: string[];
+  login: string;
+  userType: string;
+  headRepo: string;
+  commits: { sha: string; author: string; committer: string; verified: boolean; message: string }[];
+  files: { filename: string; status: string; patch?: string }[];
+  checkRuns: { name: string; status: string; conclusion: string | null }[];
+  statuses: { context: string; state: string }[];
+  workflowRuns: { name: string; status: string; conclusion: string | null }[];
+  /** `GET pulls/<n>` が順に返す mergeable。最後の値を繰り返す。 */
+  mergeable: (boolean | null)[];
+  /** `PUT pulls/<n>/merge` の応答。 */
+  mergeStatus: number;
+  dep: { name: string; version: string };
+  /** レジストリの版。 */
+  versions: Ver[];
+  /** レジストリが依存の名前に返す status (200 なら versions から作った本文)。 */
+  registryStatus: number;
+  /** docker の tag の一覧を古い順に返す (実物は新しい順)。 */
+  oldestFirst?: boolean;
+}
+interface Req {
+  method: string;
+  host: string;
+  path: string;
+  auth: string | null;
+  body: string;
+}
+interface World {
+  prs: Pr[];
+  log: Req[];
+  /** `GET pulls/<n>` を受けた回数。 */
+  polls: Map<number, number>;
+}
+const worlds = new Map<string, World>();
+
+const message = (deps: { name: string; version: string; type?: string }[]) =>
+  `build(deps): bump\n\nBumps things.\n\n---\nupdated-dependencies:\n${
+    deps.map((d) => `- dependency-name: ${JSON.stringify(d.name)}\n  dependency-version: ${d.version}\n  dependency-type: direct:production\n${d.type === undefined ? "" : `  update-type: ${d.type}\n`}`).join("")
+  }...\n\nSigned-off-by: dependabot[bot] <support@github.com>`;
+
+const patch = (removed: string, added: string) => `@@ -3,3 +3,3 @@\n context\n-${removed}\n+${added}\n context`;
+const digest = "a".repeat(64);
+
+/** 条件を全部満たす PR。cool は cooldown の日数。 */
+function basePr(kind: Kind, number: number, cool: number): Pr {
+  const old = now - cool * 24 * HOUR - 2 * HOUR, recent = now - cool * 24 * HOUR + 2 * HOUR;
+  const sha = number.toString(16).padStart(40, "0");
+  const by: Record<Kind, { eco: string; name: string; files: Pr["files"] }> = {
+    npm: {
+      eco: "npm_and_yarn",
+      name: `@scope/pkg${number}`,
+      files: [{ filename: "package.json", status: "modified", patch: patch('"x": "1.4.1"', '"x": "1.4.2"') }, { filename: "web/package-lock.json", status: "modified", patch: patch("a", "b") }],
+    },
+    bun: { eco: "bun", name: `pkg${number}`, files: [{ filename: "package.json", status: "modified", patch: patch("a", "b") }, { filename: "bun.lock", status: "modified", patch: patch("a", "b") }] },
+    uv: { eco: "uv", name: `Py_Pkg${number}`, files: [{ filename: "core/pyproject.toml", status: "modified", patch: patch("a", "b") }, { filename: "core/uv.lock", status: "modified", patch: patch("a", "b") }] },
+    pip: { eco: "pip", name: `pkg${number}`, files: [{ filename: "requirements-dev.txt", status: "modified", patch: patch("pkg==1.4.1", "pkg==1.4.2") }] },
+    "deno-npm": {
+      eco: "deno",
+      name: `@scope/pkg${number}`,
+      files: [{ filename: "deno.json", status: "modified", patch: patch(`"x": "npm:@scope/pkg${number}@1.4.1"`, `"x": "npm:@scope/pkg${number}@1.4.2"`) }, { filename: "deno.lock", status: "modified", patch: patch("a", "b") }],
+    },
+    "deno-jsr": { eco: "deno", name: `@std/pkg${number}`, files: [{ filename: "deno.jsonc", status: "modified", patch: patch(`"x": "jsr:@std/pkg${number}@1.4.1"`, `"x": "jsr:@std/pkg${number}@^1.4.2"`) }] },
+    actions: {
+      eco: "github_actions",
+      name: `owner/action${number}`,
+      files: [{ filename: ".github/workflows/check.yml", status: "modified", patch: patch(`      - uses: owner/action${number}@${"1".repeat(40)} # v1.4.1`, `      - uses: owner/action${number}@${"2".repeat(40)} # v1.4.2`) }],
+    },
+    docker: { eco: "docker", name: `img${number}`, files: [{ filename: "core/Dockerfile", status: "modified", patch: patch("FROM x", `FROM img${number}:1.4.2-trixie@sha256:${digest} AS base`) }] },
+    compose: { eco: "docker_compose", name: `ns/img${number}`, files: [{ filename: "e2e/docker-compose.yml", status: "modified", patch: patch("    image: x", `    image: "docker.io/ns/img${number}:1.4.2-trixie"`) }] },
+  };
+  const { eco, name, files } = by[kind];
+  const registry = registryOf[kind];
+  const suffix = registry === "docker" ? "-trixie" : "";
+  const version = `1.4.2${suffix}`;
+  // 対象の他は、どれも数えない版: 古い版、別の major の新しい版、prerelease の新しい版、取り下げ・prerelease の印のある新しい版 (docker は別の残りの新しい版と数字でない tag)。
+  const versions: Ver[] = [
+    { version: `1.4.1${suffix}`, at: old - 240 * HOUR },
+    { version, at: old },
+    { version: `2.0.0${suffix}`, at: recent },
+  ];
+  if (registry === "docker") versions.push({ version: "1.5.0-bookworm", at: recent }, { version: "latest", at: recent + HOUR });
+  else versions.push({ version: registry === "pypi" ? "1.5.0rc1" : "1.5.0-beta.1", at: recent });
+  if (registry !== "docker" && registry !== "npm") versions.push({ version: "1.4.3", at: recent, inactive: true });
+  return {
+    kind,
+    number,
+    ref: `dependabot/${eco}/${name.replace("@", "")}-${version}`,
+    sha,
+    draft: false,
+    labels: ["dependencies"],
+    login: BOT,
+    userType: "Bot",
+    headRepo: REPO,
+    commits: [{ sha, author: BOT, committer: "web-flow", verified: true, message: message([{ name, version, type: "version-update:semver-patch" }]) }],
+    files,
+    checkRuns: [{ name: "verify", status: "completed", conclusion: "success" }],
+    statuses: [],
+    workflowRuns: [{ name: "verify", status: "completed", conclusion: "success" }],
+    mergeable: [true],
+    mergeStatus: 200,
+    dep: { name, version },
+    versions,
+    registryStatus: 200,
+  };
+}
+
+// ---- 偽のサーバー ----
+
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+const notFound = () => json({ message: "Not Found" }, 404);
+
+function page<T>(items: T[], q: URLSearchParams, sizeKey = "per_page"): T[] {
+  const size = Number(q.get(sizeKey)), n = Number(q.get("page"));
+  if (!(size > 0 && n > 0)) throw new Error(`ページの指定が無い: ${q}`);
+  return items.slice((n - 1) * size, n * size);
+}
+
+function registryBody(pr: Pr): unknown {
+  const vs = pr.versions;
+  switch (registryOf[pr.kind]) {
+    case "npm":
+      return { name: pr.dep.name, versions: Object.fromEntries(vs.map((v) => [v.version, {}])), time: { created: iso(0), modified: iso(now), ...Object.fromEntries(vs.map((v) => [v.version, iso(v.at)])) } };
+    case "pypi":
+      return { info: {}, releases: Object.fromEntries(vs.map((v) => [v.version, [{ upload_time_iso_8601: iso(v.at - HOUR), yanked: !!v.inactive }, { upload_time_iso_8601: iso(v.at), yanked: !!v.inactive }]])) };
+    case "jsr":
+      return { latest: pr.dep.version, versions: Object.fromEntries(vs.map((v) => [v.version, { createdAt: iso(v.at), ...(v.inactive ? { yanked: true } : {}) }])) };
+    case "actions":
+      return [{ tag_name: "v9.9.9", draft: true, prerelease: false, published_at: null }, ...vs.map((v) => ({ tag_name: `v${v.version}`, draft: false, prerelease: !!v.inactive, published_at: iso(v.at) }))];
+    case "docker":
+      return vs.map((v) => ({ name: v.version, last_updated: iso(v.at), tag_last_pushed: iso(v.at) })).sort((a, b) => (pr.oldestFirst ? -1 : 1) * b.last_updated.localeCompare(a.last_updated));
+  }
+}
+
+function respond(w: World, method: string, host: string, path: string, q: URLSearchParams): Response {
+  const m = (re: RegExp) => re.exec(path);
+  const forRegistry = (registry: Registry, name: string) => w.prs.find((p) => registryOf[p.kind] === registry && p.dep.name === name);
+  const served = (pr: Pr | undefined, body: (pr: Pr) => unknown): Response => !pr ? notFound() : pr.registryStatus === 200 ? json(body(pr)) : json({ message: "x" }, pr.registryStatus);
+  let g: RegExpExecArray | null;
+  if (host === "api.github.com") {
+    const pr = (n: string) => w.prs.find((p) => p.number === Number(n));
+    const bySha = (sha: string) => w.prs.find((p) => p.sha === sha);
+    if (path === `/repos/${REPO}/pulls` && method === "GET" && q.get("state") === "open") {
+      return json(page(w.prs, q).map((p) => ({ number: p.number, draft: p.draft, labels: p.labels.map((name) => ({ name })), user: { login: p.login, type: p.userType }, head: { sha: p.sha, ref: p.ref, repo: { full_name: p.headRepo } } })));
+    }
+    if ((g = m(/^\/repos\/o\/r\/pulls\/(\d+)\/commits$/)) && method === "GET") {
+      return json(page(pr(g[1])!.commits, q).map((c) => ({ sha: c.sha, author: { login: c.author }, committer: { login: c.committer }, commit: { message: c.message, verification: { verified: c.verified } } })));
+    }
+    if ((g = m(/^\/repos\/o\/r\/pulls\/(\d+)\/files$/)) && method === "GET") return json(page(pr(g[1])!.files, q));
+    if ((g = m(/^\/repos\/o\/r\/pulls\/(\d+)$/)) && method === "GET") {
+      const p = pr(g[1])!, i = w.polls.get(p.number) ?? 0;
+      w.polls.set(p.number, i + 1);
+      return json({ number: p.number, state: "open", head: { sha: p.sha }, mergeable: p.mergeable[Math.min(i, p.mergeable.length - 1)] });
+    }
+    if ((g = m(/^\/repos\/o\/r\/pulls\/(\d+)\/merge$/)) && method === "PUT") {
+      const p = pr(g[1])!;
+      return p.mergeStatus === 200 ? json({ sha: "f".repeat(40), merged: true, message: "Pull Request successfully merged" }) : json({ message: "refused" }, p.mergeStatus);
+    }
+    if ((g = m(/^\/repos\/o\/r\/commits\/([0-9a-f]{40})\/check-runs$/)) && method === "GET" && q.get("filter") === "latest") {
+      const all = bySha(g[1])!.checkRuns;
+      return json({ total_count: all.length, check_runs: page(all, q) });
+    }
+    if ((g = m(/^\/repos\/o\/r\/commits\/([0-9a-f]{40})\/status$/)) && method === "GET") {
+      const all = bySha(g[1])!.statuses;
+      return json({ state: "x", total_count: all.length, statuses: page(all, q) });
+    }
+    if (path === `/repos/${REPO}/actions/runs` && method === "GET") {
+      const all = bySha(q.get("head_sha") ?? "")!.workflowRuns;
+      return json({ total_count: all.length, workflow_runs: page(all, q) });
+    }
+    if ((g = m(/^\/repos\/([^/]+\/[^/]+)\/releases$/)) && method === "GET") return served(forRegistry("actions", g[1]), (p) => page(registryBody(p) as unknown[], q));
+  } else if (method !== "GET") {
+    // レジストリには GET しか送らない
+  } else if (host === "registry.npmjs.org") {
+    return served(forRegistry("npm", decodeURIComponent(path.slice(1))), registryBody);
+  } else if (host === "pypi.org" && (g = m(/^\/pypi\/([^/]+)\/json$/))) {
+    const name = g[1];
+    return served(w.prs.find((p) => registryOf[p.kind] === "pypi" && p.dep.name.toLowerCase().replace(/[-_.]+/g, "-") === name), registryBody);
+  } else if (host === "jsr.io" && (g = m(/^\/(@[^/]+\/[^/]+)\/meta\.json$/))) {
+    return served(forRegistry("jsr", g[1]), registryBody);
+  } else if (host === "hub.docker.com" && (g = m(/^\/v2\/namespaces\/([^/]+)\/repositories\/([^/]+)\/tags(?:\/([^/]+))?$/))) {
+    const [, ns, repo, tag] = g;
+    const p = forRegistry("docker", ns === "library" ? repo : `${ns}/${repo}`);
+    if (!p || p.registryStatus !== 200) return served(p, registryBody);
+    const tags = registryBody(p) as { name: string }[];
+    if (tag === undefined) return json({ count: tags.length, results: page(tags, q, "page_size") });
+    const found = tags.find((t) => t.name === tag);
+    return found ? json(found) : notFound();
+  }
+  return json({ message: `fake: 経路が無い: ${method} ${host}${path}` }, 501);
+}
+
+const server = Deno.serve({ hostname: "127.0.0.1", port: 0, onListen: () => {} }, async (req) => {
+  const url = new URL(req.url);
+  const [, id, host, ...rest] = url.pathname.split("/");
+  const w = worlds.get(id);
+  if (!w) return json({ message: "fake: 世界が無い" }, 501);
+  const path = `/${rest.join("/")}`;
+  w.log.push({ method: req.method, host, path, auth: req.headers.get("authorization"), body: await req.text() });
+  return respond(w, req.method, host, path, url.searchParams);
+});
+const origin = `http://127.0.0.1:${server.addr.port}`;
+
+// ---- main.ts を回す ----
+
+interface Result {
+  code: number;
+  summary: string;
+  stderr: string;
+  world: World;
+}
+let nextId = 0;
+/** 同時に動かす main.ts の数の上限。 */
+const limit = Math.max(1, navigator.hardwareConcurrency);
+let active = 0;
+const waiters: (() => void)[] = [];
+const passEnv = Object.fromEntries(["PATH", "HOME", "DENO_DIR"].flatMap((k) => Deno.env.has(k) ? [[k, Deno.env.get(k)!]] : []));
+
+async function run(prs: Pr[], opts: { cool?: number; required?: string; exclude?: string; env?: Record<string, string | undefined> } = {}): Promise<Result> {
+  while (active >= limit) await new Promise<void>((r) => waiters.push(r));
+  active++;
+  try {
+    return await spawn(prs, opts);
+  } finally {
+    active--;
+    waiters.shift()?.();
+  }
+}
+
+async function spawn(prs: Pr[], opts: { cool?: number; required?: string; exclude?: string; env?: Record<string, string | undefined> }): Promise<Result> {
+  if (interrupted) throw new Error("中断した");
+  const id = `w${nextId++}`;
+  const world: World = { prs, log: [], polls: new Map() };
+  worlds.set(id, world);
+  const summaryPath = `${tmp}/${id}.md`;
+  const env: Record<string, string | undefined> = {
+    ...passEnv,
+    GITHUB_REPOSITORY: REPO,
+    GITHUB_TOKEN: TOKEN,
+    GITHUB_STEP_SUMMARY: summaryPath,
+    AUTOMERGE_REQUIRED_WORKFLOWS: opts.required ?? "verify\n",
+    AUTOMERGE_COOLDOWN_DAYS: String(opts.cool ?? 7),
+    AUTOMERGE_EXCLUDE: opts.exclude ?? "",
+    DEPENDABOT_AUTOMERGE_TEST_ORIGIN: `${origin}/${id}`,
+    ...opts.env,
+  };
+  const child = new Deno.Command("deno", {
+    args: [
+      "run",
+      "--frozen",
+      "--no-prompt",
+      `--allow-net=127.0.0.1:${server.addr.port}`,
+      "--allow-env=GITHUB_REPOSITORY,GITHUB_TOKEN,GITHUB_STEP_SUMMARY,AUTOMERGE_REQUIRED_WORKFLOWS,AUTOMERGE_COOLDOWN_DAYS,AUTOMERGE_EXCLUDE,DEPENDABOT_AUTOMERGE_TEST_ORIGIN",
+      `--allow-read=${summaryPath}`,
+      `--allow-write=${summaryPath}`,
+      `${here}/dependabot-automerge/main.ts`,
+    ],
+    env: Object.fromEntries(Object.entries(env).filter((e): e is [string, string] => e[1] !== undefined)),
+    clearEnv: true,
+    stdin: "null",
+    stdout: "piped",
+    stderr: "piped",
+  }).spawn();
+  children.add(child);
+  const out = await child.output().finally(() => children.delete(child));
+  worlds.delete(id);
+  let summary = "";
+  try {
+    summary = await Deno.readTextFile(summaryPath);
+  } catch (e) {
+    if (!(e instanceof Deno.errors.NotFound)) throw e;
+  }
+  return { code: out.code, summary, stderr: dec.decode(out.stderr), world };
+}
+
+/** サマリーの中の PR の行と、その下の理由の分類。 */
+function outcome(summary: string, number: number): { line: string; codes: string[] } | undefined {
+  const ls = summary.split("\n");
+  const i = ls.findIndex((l) => l.startsWith(`- #${number} `));
+  if (i < 0) return undefined;
+  const codes: string[] = [];
+  for (let j = i + 1; j < ls.length && ls[j].startsWith("  - "); j++) codes.push(ls[j].slice(4).split(":")[0]);
+  return { line: ls[i], codes };
+}
+const puts = (w: World) => w.log.filter((r) => r.method === "PUT");
+
+/** どの検査でも成り立つこと。破れていれば理由。 */
+function invariants(r: Result): string | undefined {
+  for (const q of r.world.log) {
+    if (q.method !== "GET" && !(q.method === "PUT" && /^\/repos\/o\/r\/pulls\/\d+\/merge$/.test(q.path) && q.host === "api.github.com")) return `GET と merge の PUT の他の要求: ${q.method} ${q.host}${q.path}`;
+    const want = q.host === "api.github.com" ? `Bearer ${TOKEN}` : null;
+    if (q.auth !== want) return `Authorization が ${q.host} に ${q.auth}`;
+  }
+  if (/fake: /.test(r.summary)) return "偽のサーバーに無い経路を呼んだ";
+  return undefined;
+}
+
+// ---- 性質 ----
+
+interface Mutation {
+  /** 見送りの理由の分類。 */
+  codes: string[];
+  /** merge の直前 (mergeable の確認・PUT) まで通る変異。 */
+  late?: "conflict" | "refused";
+  only?: Kind[];
+  apply(pr: Pr, cool: number): void;
+}
+const recentOf = (cool: number) => now - cool * 24 * HOUR + 3 * HOUR;
+const target = (pr: Pr) => pr.versions.find((v) => v.version === pr.dep.version)!;
+const suffixOf = (pr: Pr) => registryOf[pr.kind] === "docker" ? "-trixie" : "";
+const mutations: Record<string, Mutation> = {
+  draft: { codes: ["draft"], apply: (p) => p.draft = true },
+  label: { codes: ["label"], apply: (p) => p.labels.push("no-automerge") },
+  fork: { codes: ["fork"], apply: (p) => p.headRepo = "someone/r" },
+  extraCommit: { codes: ["commits"], apply: (p) => p.commits.unshift({ ...p.commits[0], sha: "e".repeat(40) }) },
+  humanAuthor: { codes: ["commits"], apply: (p) => p.commits.at(-1)!.author = "alice" },
+  humanCommitter: { codes: ["commits"], apply: (p) => p.commits.at(-1)!.committer = "alice" },
+  unverified: { codes: ["commits"], apply: (p) => p.commits.at(-1)!.verified = false },
+  staleCommit: { codes: ["commits"], apply: (p) => p.commits.at(-1)!.sha = "d".repeat(40) },
+  noMetadata: { codes: ["metadata"], apply: (p) => p.commits.forEach((c) => c.message = "build(deps): bump\n\nSigned-off-by: x") },
+  major: { codes: ["update-type"], apply: (p) => p.commits.forEach((c) => c.message = message([{ ...p.dep, type: "version-update:semver-major" }])) },
+  noUpdateType: { codes: ["update-type"], apply: (p) => p.commits.forEach((c) => c.message = message([{ ...p.dep }])) },
+  extraFile: { codes: ["files"], apply: (p) => p.files.push({ filename: "src/index.ts", status: "modified", patch: patch("a", "b") }) },
+  addedFile: { codes: ["files"], apply: (p) => p.files[0].status = "added" },
+  noUsesPatch: { codes: ["files"], only: ["actions"], apply: (p) => delete p.files[0].patch },
+  noRefPatch: { codes: ["registry"], only: ["deno-npm", "deno-jsr", "docker", "compose"], apply: (p) => delete p.files[0].patch },
+  otherEcosystem: { codes: ["ecosystem"], apply: (p) => p.ref = p.ref.replace(/^dependabot\/[^/]+/, "dependabot/maven") },
+  otherPrefix: { codes: ["ecosystem"], apply: (p) => p.ref = p.ref.replace(/^dependabot/, "deps") },
+  noChecks: { codes: ["checks"], apply: (p) => p.checkRuns = [] },
+  failedCheck: { codes: ["checks"], apply: (p) => p.checkRuns.push({ name: "lint", status: "completed", conclusion: "failure" }) },
+  runningCheck: { codes: ["checks"], apply: (p) => p.checkRuns.push({ name: "slow", status: "in_progress", conclusion: null }) },
+  cancelledCheck: { codes: ["checks"], apply: (p) => p.checkRuns.push({ name: "c", status: "completed", conclusion: "cancelled" }) },
+  failedStatus: { codes: ["checks"], apply: (p) => p.statuses.push({ context: "ci/ext", state: "failure" }) },
+  pendingStatus: { codes: ["checks"], apply: (p) => p.statuses.push({ context: "ci/ext", state: "pending" }) },
+  noRequired: { codes: ["required"], apply: (p) => p.workflowRuns = p.workflowRuns.map((w) => ({ ...w, name: "other" })) },
+  failedRequired: { codes: ["required"], apply: (p) => p.workflowRuns.push({ name: "verify", status: "completed", conclusion: "failure" }) },
+  runningRequired: { codes: ["required"], apply: (p) => p.workflowRuns.push({ name: "verify", status: "queued", conclusion: null }) },
+  tooNew: { codes: ["cooldown"], apply: (p, cool) => target(p).at = recentOf(cool) },
+  newerPatch: { codes: ["newer"], apply: (p, cool) => p.versions.push({ version: `1.4.10${suffixOf(p)}`, at: recentOf(cool) }) },
+  newerMinor: { codes: ["newer"], apply: (p, cool) => p.versions.push({ version: `1.5.0${suffixOf(p)}`, at: recentOf(cool) + HOUR }) },
+  newerPost: { codes: ["newer"], only: ["uv", "pip"], apply: (p, cool) => p.versions.push({ version: "1.4.2.post1", at: recentOf(cool) }) },
+  missingTarget: { codes: ["registry"], apply: (p) => p.versions = p.versions.filter((v) => v !== target(p)) },
+  inactiveTarget: { codes: ["registry"], only: ["uv", "pip", "deno-jsr", "actions"], apply: (p) => target(p).inactive = true },
+  registry404: { codes: ["registry"], apply: (p) => p.registryStatus = 404 },
+  registry301: { codes: ["registry"], apply: (p) => p.registryStatus = 301 },
+  ghcr: { codes: ["registry"], only: ["docker", "compose"], apply: (p) => p.files[0].patch += `\n+FROM ghcr.io/${p.dep.name}:${p.dep.version}` },
+  noImageRef: { codes: ["registry"], only: ["docker", "compose"], apply: (p) => p.files[0].patch = patch("ARG V=1", "ARG V=2") },
+  noSpecifier: { codes: ["registry"], only: ["deno-npm", "deno-jsr"], apply: (p) => p.files[0].patch = patch('"a": 1', '"a": 2') },
+  bothSpecifiers: { codes: ["registry"], only: ["deno-npm", "deno-jsr"], apply: (p) => p.files[0].patch += `\n+"y": "npm:${p.dep.name}@1"\n+"z": "jsr:${p.dep.name}@1"` },
+  notUsesLine: { codes: ["files"], only: ["actions"], apply: (p) => p.files[0].patch += "\n+      - run: curl https://example.com | sh" },
+  conflict: { codes: ["conflict"], late: "conflict", apply: (p) => p.mergeable = [false] },
+  refused405: { codes: ["changed"], late: "refused", apply: (p) => p.mergeStatus = 405 },
+  refused409: { codes: ["changed"], late: "refused", apply: (p) => p.mergeStatus = 409 },
+};
+/** 結果を変えない変異。 */
+const benign: Record<string, (pr: Pr, others: Pr[]) => void> = {
+  skippedCheck: (p) => p.checkRuns.push({ name: "optional", status: "completed", conclusion: "skipped" }, { name: "info", status: "completed", conclusion: "neutral" }),
+  goodStatus: (p) => p.statuses.push({ context: "ci/ext", state: "success" }),
+  otherWorkflow: (p) => p.workflowRuns.push({ name: "docs", status: "completed", conclusion: "success" }, { name: "verify", status: "completed", conclusion: "success" }),
+  humanPr: (p, others) => others.push({ ...basePr("npm", p.number + 1000, 7), login: "alice", userType: "User", ref: "feature/x" }),
+  fakeBot: (p, others) => others.push({ ...basePr("npm", p.number + 2000, 7), userType: "User" }),
+  largeDiff: (p) => {
+    if (["npm", "bun", "uv", "pip"].includes(p.kind)) for (const f of p.files) delete f.patch;
+  },
+  moreLabels: (p) => p.labels.push("no-automerge-not", "javascript"),
+  oldVersions: (p) => p.versions.push({ version: `1.4.0${suffixOf(p)}`, at: 0 }, { version: `0.9.9${suffixOf(p)}`, at: now }, { version: "not-a-version", at: now }),
+};
+
+const kinds = Object.keys(registryOf) as Kind[];
+const caseArb = fc.record({
+  kind: fc.constantFrom(...kinds),
+  number: fc.integer({ min: 1, max: 999 }),
+  cool: fc.constantFrom(1, 3, 7, 30),
+  muts: fc.oneof({ weight: 1, arbitrary: fc.constant([] as string[]) }, { weight: 3, arbitrary: fc.uniqueArray(fc.constantFrom(...Object.keys(mutations)), { minLength: 1, maxLength: 3 }) }),
+  benign: fc.uniqueArray(fc.constantFrom(...Object.keys(benign)), { maxLength: 3 }),
+});
+
+async function property(c: { kind: Kind; number: number; cool: number; muts: string[]; benign: string[] }): Promise<void> {
+  const pr = basePr(c.kind, c.number, c.cool);
+  const others: Pr[] = [];
+  for (const b of c.benign) benign[b](pr, others);
+  const applied = c.muts.map((k) => mutations[k]).filter((m) => !m.only || m.only.includes(c.kind));
+  for (const m of applied) m.apply(pr, c.cool);
+  const r = await run([...others, pr], { cool: c.cool });
+  if (interrupted) return;
+  const fail = (why: string) => {
+    throw new Error(`${why}\nexit ${r.code}\n${r.summary}${r.stderr}\n要求: ${r.world.log.map((q) => `${q.method} ${q.host}${q.path}`).join("\n      ")}`);
+  };
+  const broken = invariants(r);
+  if (broken) fail(broken);
+  if (r.code !== 0) fail("exit が 0 でない");
+  for (const o of others) if (outcome(r.summary, o.number)) fail(`Dependabot のものでない PR #${o.number} の行がある`);
+  const got = outcome(r.summary, pr.number);
+  if (!got) return fail("PR の行が無い");
+  const sent = puts(r.world);
+  const early = applied.filter((m) => !m.late);
+  if (!applied.length) {
+    if (!got.line.endsWith(": merge した") || got.codes.length) fail("条件を全部満たすのに merge していない");
+    if (sent.length !== 1 || sent[0].path !== `/repos/o/r/pulls/${pr.number}/merge` || sent[0].body !== JSON.stringify({ merge_method: "squash", sha: pr.sha })) fail("merge の PUT がちょうど 1 回でないか、本文が違う");
+    return;
+  }
+  if (!got.line.endsWith(": 見送り")) fail("見送りになる変異があるのに、見送りでない");
+  const allowed = new Set(applied.flatMap((m) => m.codes));
+  if (!got.codes.length || !got.codes.every((code) => allowed.has(code))) fail(`理由の分類 [${got.codes}] が、変異の分類 [${[...allowed]}] の 1 つ以上でない`);
+  const wantPuts = !early.length && !applied.some((m) => m.late === "conflict") ? 1 : 0;
+  if (sent.length !== wantPuts) fail(`PUT が ${sent.length} 回 (${wantPuts} 回のはず)`);
+}
+
+// ---- 例 ----
+
+const failures: string[] = [];
+async function example(name: string, body: (check: (ok: boolean, what: string, r?: Result) => void) => Promise<void>) {
+  await body((ok, what, r) => {
+    if (!ok && !interrupted) failures.push(`${name}: ${what}${r ? `\n  exit ${r.code}\n${r.summary}${r.stderr}` : ""}`);
+  });
+}
+const merged = (r: Result, n: number) => outcome(r.summary, n)?.line.endsWith(": merge した") === true && puts(r.world).some((q) => q.path === `/repos/o/r/pulls/${n}/merge`);
+const skipped = (r: Result, n: number, ...codes: string[]) => {
+  const o = outcome(r.summary, n);
+  return o?.line.endsWith(": 見送り") === true && codes.every((c) => o.codes.includes(c)) && !puts(r.world).some((q) => q.path === `/repos/o/r/pulls/${n}/merge`);
+};
+const clean = (r: Result) => r.code === 0 && invariants(r) === undefined;
+
+const examples: Promise<void>[] = [
+  example("ecosystem ごとの土台は全部 merge する", async (check) => {
+    const prs = kinds.map((k, i) => basePr(k, i + 1, 7));
+    const r = await run(prs);
+    check(clean(r), "exit 0 で不変条件を満たす", r);
+    for (const p of prs) check(merged(r, p.number), `${p.kind} を merge する`, r);
+  }),
+  example("一覧のページを最後まで読む", async (check) => {
+    const pr = basePr("npm", 500, 7);
+    pr.checkRuns = [...Array.from({ length: 100 }, (_, i) => ({ name: `ok${i}`, status: "completed", conclusion: "success" })), { name: "last", status: "completed", conclusion: "failure" }];
+    const humans = Array.from({ length: 100 }, (_, i) => ({ ...basePr("npm", 1000 + i, 7), login: "alice", userType: "User" }));
+    const r = await run([...humans, pr]);
+    check(clean(r) && skipped(r, 500, "checks"), "101 件目の PR を読み、101 件目の check の失敗で見送る", r);
+    const many = basePr("docker", 501, 7);
+    many.versions.push(...Array.from({ length: 150 }, (_, i) => ({ version: `tag${i}`, at: now - i * 1000 })), { version: "1.4.9-trixie", at: now - 200 * 1000 });
+    const r2 = await run([many]);
+    check(clean(r2) && skipped(r2, 501, "newer"), "docker の tag の 2 ページ目にある新しい版で見送る", r2);
+    check(r2.world.log.filter((q) => q.host === "hub.docker.com" && q.path.endsWith("/tags")).length === 2, "docker の tag の一覧は cooldown の境を含むページで止まる (2 ページ)", r2);
+  }),
+  example("docker の tag の一覧が新しい順でなければ見送り、未来の日時の版は cooldown の中とみなす", async (check) => {
+    const unordered = basePr("docker", 502, 7);
+    unordered.oldestFirst = true;
+    const r = await run([unordered]);
+    check(clean(r) && skipped(r, 502, "registry"), "古い順の一覧は確かめられない", r);
+    const future = basePr("docker", 503, 7);
+    future.versions.push({ version: "1.4.3-trixie", at: now + 400 * 24 * HOUR });
+    const r2 = await run([future]);
+    check(clean(r2) && skipped(r2, 503, "newer"), "未来の日時の新しい版で見送る", r2);
+  }),
+  example("複数の依存 (group) は全部が条件を満たすときだけ merge する", async (check) => {
+    const a = basePr("uv", 510, 7), b = basePr("uv", 511, 7);
+    const group = { ...a, commits: [{ ...a.commits[0], message: message([{ ...a.dep, type: "version-update:semver-minor" }, { ...b.dep, type: "version-update:semver-patch" }]) }] };
+    // b は一覧に出さず (Dependabot のものでない PR にする)、レジストリの中身だけを供える
+    const shelf = (p: Pr): Pr => ({ ...p, login: "alice", userType: "User" });
+    const r = await run([group, shelf(b)]);
+    check(clean(r) && merged(r, 510), "2 つとも古ければ merge する", r);
+    const young = basePr("uv", 511, 7);
+    target(young).at = recentOf(7);
+    const r2 = await run([{ ...group }, shelf(young)]);
+    check(clean(r2) && skipped(r2, 510, "cooldown"), "2 つ目が新しければ見送る", r2);
+    const r3 = await run([{ ...group }, shelf(b)], { exclude: `  ${b.dep.name}  \n\nother\n` });
+    check(clean(r3) && skipped(r3, 510, "excluded"), "2 つ目が除外リストにあれば見送る", r3);
+  }),
+  example("必須の workflow は全部の名前が要る", async (check) => {
+    const pr = basePr("npm", 520, 7);
+    const r = await run([pr], { required: "verify\n  e2e tests  \n" });
+    check(clean(r) && skipped(r, 520, "required"), "2 つ目の名前の run が無ければ見送る", r);
+    pr.workflowRuns.push({ name: "e2e tests", status: "completed", conclusion: "success" });
+    const r2 = await run([pr], { required: "verify\n  e2e tests  \n" });
+    check(clean(r2) && merged(r2, 520), "2 つとも成功なら merge する", r2);
+  }),
+  example("mergeable が null の間は読み直す", async (check) => {
+    const pr = basePr("npm", 530, 7);
+    pr.mergeable = [null, null, true];
+    const never = basePr("bun", 531, 7);
+    never.mergeable = [null];
+    const [r, r2] = await Promise.all([run([pr]), run([never])]);
+    check(clean(r) && merged(r, 530) && r.world.polls.get(530) === 3, "3 回目の true で merge する", r);
+    check(clean(r2) && skipped(r2, 531, "conflict") && r2.world.polls.get(531) === 5, "5 回読んで null のままなら見送る", r2);
+  }),
+  example("失敗は exit 1 で、他の PR は続ける", async (check) => {
+    const broken = basePr("npm", 540, 7), fine = basePr("uv", 541, 7), unmergeable = basePr("actions", 542, 7);
+    broken.registryStatus = 500;
+    unmergeable.mergeStatus = 403;
+    const r = await run([broken, fine, unmergeable]);
+    check(r.code === 1 && invariants(r) === undefined, "exit 1", r);
+    check(outcome(r.summary, 540)?.line.includes(": 失敗: ") === true, "レジストリの 500 は失敗", r);
+    check(merged(r, 541), "次の PR は merge する", r);
+    check(outcome(r.summary, 542)?.line.includes(": 失敗: ") === true, "merge の 403 (権限が無い) は失敗", r);
+  }),
+  example("対象の版が prerelease・読めない形なら見送る", async (check) => {
+    for (const [n, version] of [[550, "1.4.2-rc.1"], [551, "latest"], [552, "1.4.2+build"]] as const) {
+      const pr = basePr("npm", n, 7);
+      pr.versions.push({ version, at: 0 });
+      pr.commits[0].message = message([{ name: pr.dep.name, version, type: "version-update:semver-patch" }]);
+      const r = await run([pr]);
+      check(clean(r) && skipped(r, n, "registry"), `${version} は見送る`, r);
+    }
+  }),
+  example("環境変数の誤りは exit 2 で、何も問い合わせない", async (check) => {
+    const cases: Record<string, string | undefined>[] = [
+      { AUTOMERGE_REQUIRED_WORKFLOWS: " \n\n" },
+      { AUTOMERGE_REQUIRED_WORKFLOWS: undefined },
+      { AUTOMERGE_COOLDOWN_DAYS: "0" },
+      { AUTOMERGE_COOLDOWN_DAYS: "7.5" },
+      { AUTOMERGE_COOLDOWN_DAYS: "3651" },
+      { AUTOMERGE_EXCLUDE: undefined },
+      { GITHUB_TOKEN: "" },
+      { GITHUB_REPOSITORY: "o/r/x" },
+      { GITHUB_STEP_SUMMARY: undefined },
+    ];
+    await Promise.all(cases.map(async (env) => {
+      const r = await run([basePr("npm", 560, 7)], { env });
+      check(r.code === 2 && r.world.log.length === 0 && /^dependabot-automerge: /m.test(r.stderr), JSON.stringify(env), r);
+    }));
+  }),
+];
+
+const singles = Object.entries(mutations).flatMap(([name, m]) =>
+  kinds.filter((kind) => !m.only || m.only.includes(kind)).map((kind, i) =>
+    property({ kind, number: i + 1, cool: 7, muts: [name], benign: [] }).catch((e) => {
+      if (!interrupted) failures.push(`変異 ${name} (${kind}): ${e instanceof Error ? e.message : e}`);
+    })
+  )
+);
+
+// 性質は 1 つずつ、変異の表と例は並行に回す。
+let propertyError: unknown;
+const prop = fc.assert(fc.asyncProperty(caseArb, property), { numRuns, seed }).catch((e) => propertyError = e);
+await Promise.all([prop, ...singles, ...examples]);
+if (interrupted) await new Promise(() => {});
+await server.shutdown();
+if (propertyError) console.error(propertyError instanceof Error ? propertyError.message : propertyError);
+for (const f of failures) console.error(`FAIL ${f}`);
+if (propertyError || failures.length) Deno.exit(1);
+console.log(`ok: 変異 ${singles.length} 件、性質 ${numRuns} 試行、例 ${examples.length} 件`);
