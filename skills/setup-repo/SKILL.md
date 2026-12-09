@@ -134,15 +134,19 @@ return context
 ## 8. Dependabot の PR の自動 merge (任意)
 
 - Dependabot の PR を、条件を全部満たすときだけ squash で merge する。判定するのは ikeyan/agent-files の再利用ワークフローで、リポには agent-sync の `dependabot-automerge` 部品が呼び出し側の `.github/workflows/dependabot-automerge.yml` を置く。
-  - 条件 (patch・minor だけ、変わるのはマニフェストと lock だけ、CI の成功、対象の版と同じ major の新しい版の cooldown など) と、公開日時を確かめられる ecosystem・レジストリの表: ikeyan/agent-files の `dependabot-automerge/main.ts` の先頭。
+  - 条件 (patch・minor だけ、変わるのはマニフェストと lock だけ、commit message の版と差分の版の一致、CI の成功、対象の版と同じ major の新しい版の cooldown など) と、公開日時を確かめられる ecosystem・レジストリの表: ikeyan/agent-files の `dependabot-automerge/main.ts` の先頭。
   - 起動・権限・`GITHUB_TOKEN` の制約: ikeyan/agent-files の `.github/workflows/dependabot-automerge.yml` の先頭。
 - 入れてよいリポ:
   - PR で CI が走る。走らないリポには入れない (入れても全部の PR が見送りになる)。
+    - 必須にする workflow は、Dependabot の PR で job が 1 つ以上走るもの。job が全部 skip された run は結果が skipped で、成功に数えない。
   - merge の後に既定ブランチで走らせたい workflow (デプロイなど) が無い。`GITHUB_TOKEN` の merge は既定ブランチの workflow を起こさない。
   - リポの Actions の設定が、ikeyan/agent-files の再利用ワークフローと、それが使う `actions/checkout`・`denoland/setup-deno` を許している。
-- 導入:
-  - `.agent-sync/archetype/archetype.lua` に `context:merge(catalog.render("agent-files/dependabot-automerge", context))` を足す。
-  - `.agent-sync/answers.yaml` に次を書き、`.agent-sync/sync.sh` を起動する。呼び出し側は既定ブランチに入ってから動く (`workflow_run` と `schedule` は既定ブランチの定義で起きる)。
+- 導入 (起動は 2 回に分ける):
+  1. `.agent-sync/archetype/archetype.yaml` の sha を、この部品のある commit (`9986f16` 以降) へ上げて `.agent-sync/sync.sh` を起動する。部品の行はまだ足さない。
+     - この部品は sync.sh が渡す `agent_sync_sha` を使う。それを渡すのは `9986f16` 以降の sync.sh で、起動するのはリポに今ある sync.sh (新しいものは、この起動の diff で入って次の起動から効く)。
+     - 分けずに古い sync.sh で部品を描画すると、`no answer or default for 'agent-files の sha …'` で落ちる。
+     - リポの sync.sh が既に `9986f16` 以降のものなら、この起動は要らない。
+  2. `.agent-sync/archetype/archetype.lua` に `context:merge(catalog.render("agent-files/dependabot-automerge", context))` を足し、`.agent-sync/answers.yaml` に次を書いて、もう一度 `.agent-sync/sync.sh` を起動する。呼び出し側は既定ブランチに入ってから動く (`workflow_run` と `schedule` は既定ブランチの定義で起きる)。
 
 ```yaml
 # PR で走る CI の workflow の名前 (workflow の name:)。1 件以上。その完了で起動し、全部が head の commit で成功していることを merge の条件にする。
@@ -158,3 +162,7 @@ dependabot_automerge_exclude: []
   - 1 つの PR だけ止めるには `no-automerge` ラベルを付ける。
   - 人が push した・GitHub の画面で base を取り込んだ PR は自動 merge しない。`@dependabot rebase` で Dependabot に作り直させると対象に戻る。
   - major の更新、公開日時を確かめられない依存 (ghcr.io のイメージ、release の無い action、docker の digest だけの更新など) は人が merge する。
+  - commit message の版と差分が固定する版が合わない PR (Dependabot が作り直した後に起きることがある) と、差分から版を読めない更新 (yarn.lock・pnpm-lock.yaml だけが変わるものなど) も見送る。`@dependabot recreate` で作り直させるか、人が merge する。
+  - 呼び出し側の `uses: ikeyan/agent-files/…@<sha>` の行は、Dependabot (github-actions) の更新の対象にならない前提で置いている: Dependabot が sha で固定した行を上げるのは、相手のリポに版の形の tag があるときだけで、ikeyan/agent-files には tag が無い (dependabot-core の `github_actions/lib/dependabot/github_actions/package/package_details_fetcher.rb` の `release_list_for_git_dependency`。2026-12-09 に commit `e6817a08` を読んだ)。
+    - ikeyan/agent-files に版の形の tag (`v1.2.3` など) を打たない。打つと、各リポで Dependabot がこの行を上げる PR を出し、merge すると agent-sync が生成物の変更として落ちる。
+    - そういう PR が来ても自動 merge はしない (版が sha で、release と突き合わせられない)。close して、sha は `.agent-sync/archetype/archetype.yaml` で上げる。

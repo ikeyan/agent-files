@@ -5,7 +5,8 @@
 -- agent_sync_sha は sync.sh が渡す (上流を固定した sha)。呼び出す再利用ワークフローを同じ sha で固定する。
 -- 値は YAML にそのまま書くので、YAML の構文に触れない文字だけを通す。
 local context = Context.new()
-context:prompt_text("agent-files の sha (sync.sh が渡す):", "agent_sync_sha")
+-- 問いの文言は、答えが無いときの archetect の失敗 (no answer or default for '…') にそのまま出る。agent_sync_sha を渡さない古い sync.sh で描画したときに、直し方が読めるようにする。
+context:prompt_text("agent-files の sha (sync.sh が渡す。無いと言われたら .agent-sync/sync.sh が古い: この部品の行を外して sha の更新だけを先に当てる):", "agent_sync_sha")
 context:prompt_list("PR で走る CI の workflow の名前:", "dependabot_automerge_ci_workflows")
 context:prompt_int("cooldown の日数:", "dependabot_automerge_cooldown_days")
 context:prompt_list("自動 merge しない依存の名前:", "dependabot_automerge_exclude")

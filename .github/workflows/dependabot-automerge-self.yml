@@ -1,0 +1,28 @@
+# このリポ自身の Dependabot の PR を自動 merge する呼び出し側。条件・権限・注意は、呼び出す再利用ワークフロー (dependabot-automerge.yml) の先頭。
+# 他のリポは agent-sync の dependabot-automerge 部品が置く呼び出し側から、commit の sha で固定して呼ぶ。このリポは同じ commit の workflow をパスで呼ぶので、固定する sha も agent-sync の入力 (.agent-sync/) も持たない。
+# 部品の置き先 (.github/workflows/dependabot-automerge.yml) は、このリポでは再利用ワークフロー自身のパスなので、部品は当てられない。
+name: dependabot-automerge-self
+
+on:
+  workflow_run:
+    workflows:
+      - verify
+    types: [completed]
+  schedule:
+    - cron: "23 21 * * *"
+
+permissions: {}
+
+jobs:
+  automerge:
+    permissions:
+      contents: write
+      pull-requests: read
+      checks: read
+      statuses: read
+      actions: read
+    uses: ./.github/workflows/dependabot-automerge.yml
+    with:
+      cooldown-days: 7
+      required-workflows: |
+        verify

@@ -1,5 +1,5 @@
 # Dependabot の PR を、条件を全部満たすときだけ squash で merge する再利用ワークフロー。条件と入力の定義域は dependabot-automerge/main.ts の先頭。
-# 各リポは agent-sync の dependabot-automerge 部品が置く呼び出し側 (components/dependabot-automerge/content/) から、commit の sha で固定して呼ぶ。導入は skills/setup-repo/SKILL.md の 8 節。
+# 各リポは agent-sync の dependabot-automerge 部品が置く呼び出し側 (components/dependabot-automerge/content/) から、commit の sha で固定して呼ぶ。導入は skills/setup-repo/SKILL.md の 8 節。このリポ自身は dependabot-automerge-self.yml がパスで呼ぶ。
 #
 # 呼び出し側の起動:
 # - PR で走る CI の workflow の `workflow_run: completed`。Dependabot が起こした pull_request の run の token は読み取り専用だが、workflow_run の run は既定ブランチの workflow の定義で動き、書ける token を持つ (docs: Events that trigger workflows の workflow_run、Dependabot on GitHub Actions の制限の一覧に workflow_run は無い。2026-12-09 に github/docs の 1786ead を読んだ)。
