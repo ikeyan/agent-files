@@ -45,6 +45,7 @@
   - pr-workflow の `cleanup-branch.sh` の fixture (`scripts/test-cleanup-branch.ts`)
   - pr-workflow の `pr.sh` の、fake GitHub を相手にした model based test (`scripts/test-pr.ts`。fast-check)
   - pr-workflow の `codex-limits.sh` の、偽の codex を相手にした fixture (`scripts/test-codex-limits.ts`)
+  - `dependabot-automerge/main.ts` (再利用ワークフローが回す Dependabot の PR の判定) の、偽の GitHub とレジストリを相手にした変異の表と model based test (`scripts/test-dependabot-automerge.ts`。fast-check)
   - agent-sync の `sync.sh` の、このリポの catalog から作った手元の上流を相手にした fixture (`scripts/test-agent-sync.ts`。検査ごとに下流のリポを分けて並行に回す):
     - OS の sandbox を適用できない環境 (別の sandbox の中など) では、最初の描画が sync.sh の「OS の sandbox を適用できない」で落ちるので、描画を伴う残りの検査を飛ばして理由を stderr に出す。
     - 全部を検査するには、適用できる環境で回す。
@@ -71,7 +72,7 @@
 
 ## このリポのスクリプトの言語
 
-- このリポの中でだけ動く test と開発用のスクリプトは TypeScript (Deno) で書く。
+- このリポの中でだけ動く test と開発用のスクリプトと、このリポの checkout の中で GitHub Actions が回すスクリプト (`dependabot-automerge/main.ts`) は TypeScript (Deno) で書く。
   - 理由:
     - 型の検査ができる。
     - stack trace が読める。

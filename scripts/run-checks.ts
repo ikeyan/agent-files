@@ -280,6 +280,14 @@ const steps: [string, () => Promise<Run>][] = [
       `--allow-read=${tmpdir}`,
       `--allow-write=${tmpdir}`,
     ], "scripts/test-pr.ts")],
+  ["scripts/test-dependabot-automerge.ts", () =>
+    deno([
+      "--allow-run=deno",
+      "--allow-net=127.0.0.1",
+      "--allow-env=AUTOMERGE_RUNS,FC_SEED,PATH,TMPDIR,HOME,DENO_DIR",
+      `--allow-read=${tmpdir}`,
+      `--allow-write=${tmpdir}`,
+    ], "scripts/test-dependabot-automerge.ts")],
   ["deno.json の imports", importKeys],
   ["scripts/verify.ts", async () => {
     const ls = await gitFiles([]);
