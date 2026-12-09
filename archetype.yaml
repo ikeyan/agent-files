@@ -9,3 +9,5 @@ catalog:
     source: ./components/pre-push
   pr-workflow:
     source: ./components/pr-workflow
+  dependabot-automerge:
+    source: ./components/dependabot-automerge

@@ -41,8 +41,11 @@ skills の外に各リポへ置くファイルは、ルートの `archetype.yaml
 - `hooks/pre-push`
 - pr-workflow
 - agent-sync の `sync.sh` と `render.sb`
+- Dependabot の PR の自動 merge の呼び出し側 (`.github/workflows/dependabot-automerge.yml`。リポの answers から描画する)
 
 配る pr-workflow のスクリプト (`pr.sh`・`codex-limits.sh`) は、各リポで jq 1.6 以上を前提にする。Raspberry Pi OS (Debian 12 bookworm) の jq が 1.6 なので、1.6 を下限にしている (canon: `facts/jq/parse-error-prefix`)。
+
+Dependabot の PR の自動 merge は、このリポの再利用ワークフロー [`.github/workflows/dependabot-automerge.yml`](.github/workflows/dependabot-automerge.yml) が [`dependabot-automerge/main.ts`](dependabot-automerge/main.ts) を回して判定する。各リポの呼び出し側は、agent-sync が固定した sha と同じ sha でこのワークフローを呼ぶ。条件は main.ts の先頭、導入は [setup-repo の 8 節](skills/setup-repo/SKILL.md#8-dependabot-の-pr-の自動-merge-任意)。
 
 各リポは固定した版から `.agent-sync/sync.sh` で当てる。導入と運用は [setup-repo の 7 節](skills/setup-repo/SKILL.md#7-agent-sync-ikeyanagent-files-のファイルの配布)。
 

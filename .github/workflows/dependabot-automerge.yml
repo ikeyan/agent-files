@@ -1,0 +1,72 @@
+# Dependabot の PR を、条件を全部満たすときだけ squash で merge する再利用ワークフロー。条件と入力の定義域は dependabot-automerge/main.ts の先頭。
+# 各リポは agent-sync の dependabot-automerge 部品が置く呼び出し側 (components/dependabot-automerge/content/) から、commit の sha で固定して呼ぶ。導入は skills/setup-repo/SKILL.md の 8 節。
+#
+# 呼び出し側の起動:
+# - PR で走る CI の workflow の `workflow_run: completed`。Dependabot が起こした pull_request の run の token は読み取り専用だが、workflow_run の run は既定ブランチの workflow の定義で動き、書ける token を持つ (docs: Events that trigger workflows の workflow_run、Dependabot on GitHub Actions の制限の一覧に workflow_run は無い。2026-12-09 に github/docs の 1786ead を読んだ)。
+# - 1 日 1 回の `schedule`。新しい版の cooldown が抜けた PR は、CI が走り直さないので、これが拾い直す。
+# 判定は毎回、open な Dependabot の PR の全部に対して行う (起動の種類で対象を変えない)。
+#
+# PR のコードは checkout も実行もしない。checkout するのはこの workflow を定義したリポのこの commit (job.workflow_repository・job.workflow_sha) で、PR の内容は API の応答として読む。
+# 権限: 書くのは contents (merge) だけ。読むのは pull-requests (一覧・コミット・差分)・checks (check run)・statuses (commit status)・actions (workflow run)。API ごとに要る権限は docs の Permissions required for GitHub Apps。
+# check の成功は main.ts が自分で確かめてから merge する。branch protection・ruleset・GitHub の auto-merge を持たないリポ (無料プランの非公開リポ) でも同じ条件で動く。
+#
+# GITHUB_TOKEN で merge した push は、既定ブランチの workflow (push の CI・デプロイ) を起こさない (docs: Triggering a workflow の "events triggered by the GITHUB_TOKEN will not create a new workflow run")。merge の後に既定ブランチで走らせたいものがあるリポは、この workflow でなく GitHub App の token で merge する仕組みが要る。
+# CI が PR で走らないリポでは使わない (必須の workflow の run が head に現れず、全部の PR が見送りになる)。
+name: dependabot-automerge
+
+on:
+  workflow_call:
+    inputs:
+      required-workflows:
+        description: PR で走る CI の workflow の名前 (workflow の `name:`)。1 行 1 件、1 件以上。全部が head の commit で成功していること。
+        required: true
+        type: string
+      cooldown-days:
+        description: 対象の版と、同じ major の新しい版が、公開からこの日数経っていること (1〜3650)。
+        required: true
+        type: number
+      exclude:
+        description: 自動 merge しない依存の名前 (Dependabot の commit message の dependency-name)。1 行 1 件。
+        required: false
+        type: string
+        default: ""
+
+permissions: {}
+
+jobs:
+  automerge:
+    # CI の完了で起きたときは、Dependabot のブランチの成功した run のときだけ動く (人の PR や main の CI の完了のたびに runner を使わない)。
+    if: github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && startsWith(github.event.workflow_run.head_branch, 'dependabot/'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # 同じリポで 2 つを同時に動かさない (判定は毎回全部の PR を見るので、待たせた 1 つが残りを拾う)。
+    concurrency:
+      group: dependabot-automerge
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: read
+      checks: read
+      statuses: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
+        with:
+          deno-version: v2.x
+      # deno の許可で、token を持つプロセスが話せる相手と触れるファイルを絞る。依存 (deno.lock で固定した @std/yaml) の取得は --allow-net の外で、--frozen が lock との食い違いを落とす。
+      - run: >-
+          deno run --frozen --no-prompt
+          --allow-net=api.github.com,registry.npmjs.org,pypi.org,jsr.io,hub.docker.com
+          --allow-env=GITHUB_REPOSITORY,GITHUB_TOKEN,GITHUB_STEP_SUMMARY,AUTOMERGE_REQUIRED_WORKFLOWS,AUTOMERGE_COOLDOWN_DAYS,AUTOMERGE_EXCLUDE,DEPENDABOT_AUTOMERGE_TEST_ORIGIN
+          "--allow-read=$GITHUB_STEP_SUMMARY" "--allow-write=$GITHUB_STEP_SUMMARY"
+          dependabot-automerge/main.ts
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          AUTOMERGE_REQUIRED_WORKFLOWS: ${{ inputs.required-workflows }}
+          AUTOMERGE_COOLDOWN_DAYS: ${{ inputs.cooldown-days }}
+          AUTOMERGE_EXCLUDE: ${{ inputs.exclude }}

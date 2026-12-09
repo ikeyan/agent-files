@@ -2,7 +2,8 @@
  * test-agent-sync.ts — skills/setup-repo/agent-sync/sync.sh を、このリポの catalog (作業ツリーのもの) から作った手元の上流と、下流のリポを相手に回す。verify.sh から呼ぶ。
  *
  * 検査すること:
- * - 初回: 部品の一覧のファイルを、上流と同じバイトと一覧の mode で置く。一覧の mode は上流の git の mode と同じ。手で写した sync.sh と render.sb は同じバイトなので引き取る。下流の archetype が描画したファイルも置く。
+ * - dependabot-automerge の部品: 呼び出し側の workflow を、answers の値と sync.sh が渡す上流の sha (agent_sync_sha) で描画して置く。answers.yaml の agent_sync_sha は使わない。answers が部品の定義域の外なら落ちる。
+ * - 初回: 部品の一覧 (dependabot-automerge を除く。下流の初期の archetype が合成する 3 つ) のファイルを、上流と同じバイトと一覧の mode で置く。一覧の mode は上流の git の mode と同じ。手で写した sync.sh と render.sb は同じバイトなので引き取る。下流の archetype が描画したファイルも置く。
  * - 2 回目は何も変えず、mode のずれと消したファイルは戻す。
  * - 上流の更新 (v1 → v2): 変わったファイルを置き直し、一覧から消えたファイルを消す (ディレクトリは消さず、利用者の空のディレクトリが残る)。
  * - 作業ツリーと git の状態を変えずに落ちる (理由も見る):
@@ -407,7 +408,7 @@ await git(up, ["add", "-A"]);
 await git(up, ["commit", "-q", "-m", "v1"]);
 const v1 = chomp(await git(up, ["rev-parse", "HEAD"]));
 const lists = (await git(up, ["ls-tree", "-r", "-z", "--name-only", v1, "--", "components"])).split("\0")
-  .filter((p) => p && /\/content\/\.agent-sync\/files\//.test(p) && !p.startsWith("components/probe/")).sort();
+  .filter((p) => p && /\/content\/\.agent-sync\/files\//.test(p) && !["probe", "dependabot-automerge"].some((c) => p.startsWith(`components/${c}/`))).sort();
 if (!lists.length) {
   console.error("上流に部品の一覧が無い");
   Deno.exit(1);
@@ -1269,6 +1270,46 @@ fixture("probe の部品", async (t) => {
   if (got !== ["write-outside", "read-outside", "os.execute", "io.popen"].map((n) => `${n}: nil`).join("\n")) t.fail(`probe の部品: sandbox の外への操作が通った — ${got}`);
   const outside = (await Array.fromAsync(Deno.readDir(`${tmp}/outside`))).map((e) => e.name);
   if (outside.length) t.fail(`probe の部品: sandbox の外にファイルができた — ${outside.join(" ")}`);
+});
+
+// 描画する部品: answers と、sync.sh が渡す上流の sha から呼び出し側の workflow を作る
+fixture("dependabot-automerge の部品", async (t) => {
+  const name = "dependabot-automerge の部品";
+  const d = `${t.dir}/automerge`;
+  await makeDs(d, v1);
+  await editLines(lua(d), (ls) => ls.flatMap((l) => l === "return context" ? ['context:merge(catalog.render("agent-files/dependabot-automerge", context))', l] : [l]));
+  const answers = (extra: string) => Deno.writeTextFile(`${d}/.agent-sync/answers.yaml`, `project: demo\nagent_sync_sha: ${"0".repeat(40)}\n${extra}`);
+  const good = 'dependabot_automerge_ci_workflows: [verify, "e2e tests"]\ndependabot_automerge_cooldown_days: 7\n';
+  await answers(`${good}dependabot_automerge_exclude: ["@prisma/client", goauthentik/server]\n`);
+  await git(d, ["add", "-A"]);
+  await git(d, ["commit", "-q", "-m", "automerge"]);
+  await syncOk(t, name, d);
+  const wf = `${d}/.github/workflows/dependabot-automerge.yml`;
+  const got = await readOr(wf);
+  const want = [
+    '    workflows:\n      - "verify"\n      - "e2e tests"\n    types: [completed]\n',
+    `    uses: ikeyan/agent-files/.github/workflows/dependabot-automerge.yml@${v1}\n`,
+    "      cooldown-days: 7\n      required-workflows: |\n        verify\n        e2e tests\n      exclude: |\n        @prisma/client\n        goauthentik/server\n",
+  ];
+  for (const w of want) if (!got.includes(w)) t.fail(`${name}: 描画した workflow に ${JSON.stringify(w)} が無い — ${got}`);
+  if (got.includes("{{") || got.includes("{%")) t.fail(`${name}: 描画した workflow にテンプレートの記法が残っている`);
+  if (await executable(wf)) t.fail(`${name}: workflow の mode が 644 でない`);
+  await git(d, ["add", "-A"]);
+  await git(d, ["commit", "-q", "-m", "sync"]);
+  await answers(`${good}dependabot_automerge_exclude: []\n`);
+  await syncOk(t, `${name} (除外なし)`, d);
+  if (!(await readOr(wf)).endsWith("      exclude: |\n")) t.fail(`${name}: 除外が 0 件のとき exclude が空でない — ${await readOr(wf)}`);
+  await git(d, ["add", "-A"]);
+  await git(d, ["commit", "-q", "-m", "sync 2"]);
+  for (const [why, bad] of [
+    ["CI の workflow が 0 件", "dependabot_automerge_ci_workflows: []\ndependabot_automerge_cooldown_days: 7\ndependabot_automerge_exclude: []\n"],
+    ["workflow の名前に YAML の字", 'dependabot_automerge_ci_workflows: ["a: b"]\ndependabot_automerge_cooldown_days: 7\ndependabot_automerge_exclude: []\n'],
+    ["cooldown が 0", "dependabot_automerge_ci_workflows: [verify]\ndependabot_automerge_cooldown_days: 0\ndependabot_automerge_exclude: []\n"],
+    ["除外の名前に空白", 'dependabot_automerge_ci_workflows: [verify]\ndependabot_automerge_cooldown_days: 7\ndependabot_automerge_exclude: ["x y"]\n'],
+  ]) {
+    await answers(bad);
+    await expectFail(t, `${name}: ${why}`, d, "が定義域の外");
+  }
 });
 
 // 取り出しは git の設定 (core.autocrlf・core.eol) に依らず、置くバイトは上流の blob と同じ (checkout なら shebang が CRLF になる。canon: facts/git/checkout-filters-vs-raw-blob)

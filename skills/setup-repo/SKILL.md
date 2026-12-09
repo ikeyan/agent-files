@@ -39,7 +39,7 @@ description: Use when creating a new repository, bringing an existing repository
   - ラッパー方式の [sfw](https://github.com/SocketDev/sfw-free) (多くのパッケージマネージャーに対応)
   - bun なら `install.security.scanner`
 - インストール作業は install-deps skill で行う。上記の常設スキャン設定とは独立の、インストール直前の新着パッケージ audit の層で、audit の仕様は install-deps 側を正とする。
-- Dependabot 等でバージョン更新を管理する
+- Dependabot 等でバージョン更新を管理する。patch・minor の更新の PR を自動で merge するなら 8 節。
 - 例外: 供給元が中央集権的に品質管理されている (apt (not PPA) 等)、または ikeyan/agent-files 自身 (本標準の trust root) の場合、リスクが緩和されていると判断するなら unpinned でもよい
 
 ### セキュリティモデル
@@ -96,11 +96,12 @@ description: Use when creating a new repository, bringing an existing repository
 | `agent-sync` | `.agent-sync/sync.sh`・`.agent-sync/render.sb` | `.agent-sync/archetype/`・`.agent-sync/answers.yaml` |
 | `pre-push` | `hooks/pre-push` | `hooks/pre-push.local` (3 節) |
 | `pr-workflow` | `.claude/skills/pr-workflow/` の `repo.md` 以外 | `.claude/skills/pr-workflow/repo.md` (6 節) |
+| `dependabot-automerge` (任意) | `.github/workflows/dependabot-automerge.yml` (answers から描画する) | `.agent-sync/answers.yaml` の `dependabot_automerge_*` (8 節) |
 
 - リポの `.agent-sync/`:
   - `archetype/archetype.yaml`: catalog に ikeyan/agent-files を commit の sha (40 桁) で固定する。sha の書き換えが更新。
   - `archetype/archetype.lua`: 使う部品を `catalog.render` で合成する。リポ自身が描画するファイルは `archetype/content/` に置き、`content/.agent-sync/files/<名前>` の一覧に `-<TAB><置き先><TAB><mode>` の行で載せる (一覧の形は [sync.sh](agent-sync/sync.sh) の先頭)。`if_exists` は `Existing.Error` にする (重なりを後勝ちにしない)。
-  - `answers.yaml`: 問いの答え。問いが無ければ `{}`。
+  - `answers.yaml`: 問いの答え。問いが無ければ `{}`。`agent_sync_sha` は書かない (sync.sh が `archetype.yaml` の sha を渡す)。
   - `generated`: sync.sh が置いたものの一覧。1 行 1 件 `<パス><TAB><置いたバイトの id>` (`git hash-object --no-filters` の id)。sync.sh が書き換え、前回の結果か利用者の変更かの判定と、古いパスを消すのに使う。初回は空のファイル。
   - `sync.sh`・`render.sb`: agent-sync 部品が置く。
 
@@ -129,3 +130,31 @@ return context
   - 置き先・古いパスの中身が、generated に記録した id (前回置いたもの) とも今回置くものとも違えば、利用者の変更として落ちる。commit 済みでも同じ。git の状態は見ないので、前回の結果が未コミットでも続けて起動できる。生成物を直したくなったら、置く元 (上流・リポの archetype) を直す。
 - 初回: 固定する sha の `skills/setup-repo/agent-sync/sync.sh` と `render.sb` を `.agent-sync/` へ手で写し (`sync.sh` は mode 755)、上の `archetype/`・`answers.yaml`・空の `generated` を作って起動する。写した `sync.sh` と `render.sb` は置くものと同じバイトなので、そのまま引き取られる。
 - 更新: `archetype.yaml` の sha を書き換えて起動し、`git diff` を確かめてコミットする。`sync.sh` 自身の更新も同じ diff に出て、次の起動から効く。
+
+## 8. Dependabot の PR の自動 merge (任意)
+
+- Dependabot の PR を、条件を全部満たすときだけ squash で merge する。判定するのは ikeyan/agent-files の再利用ワークフローで、リポには agent-sync の `dependabot-automerge` 部品が呼び出し側の `.github/workflows/dependabot-automerge.yml` を置く。
+  - 条件 (patch・minor だけ、変わるのはマニフェストと lock だけ、CI の成功、対象の版と同じ major の新しい版の cooldown など) と、公開日時を確かめられる ecosystem・レジストリの表: ikeyan/agent-files の `dependabot-automerge/main.ts` の先頭。
+  - 起動・権限・`GITHUB_TOKEN` の制約: ikeyan/agent-files の `.github/workflows/dependabot-automerge.yml` の先頭。
+- 入れてよいリポ:
+  - PR で CI が走る。走らないリポには入れない (入れても全部の PR が見送りになる)。
+  - merge の後に既定ブランチで走らせたい workflow (デプロイなど) が無い。`GITHUB_TOKEN` の merge は既定ブランチの workflow を起こさない。
+  - リポの Actions の設定が、ikeyan/agent-files の再利用ワークフローと、それが使う `actions/checkout`・`denoland/setup-deno` を許している。
+- 導入:
+  - `.agent-sync/archetype/archetype.lua` に `context:merge(catalog.render("agent-files/dependabot-automerge", context))` を足す。
+  - `.agent-sync/answers.yaml` に次を書き、`.agent-sync/sync.sh` を起動する。呼び出し側は既定ブランチに入ってから動く (`workflow_run` と `schedule` は既定ブランチの定義で起きる)。
+
+```yaml
+# PR で走る CI の workflow の名前 (workflow の name:)。1 件以上。その完了で起動し、全部が head の commit で成功していることを merge の条件にする。
+dependabot_automerge_ci_workflows: [verify]
+# 対象の版と、同じ major の新しい版が、公開からこの日数経っていること。dependabot.yml の cooldown より長くてよい (日数が経つまで、毎日の起動が見送る)。
+dependabot_automerge_cooldown_days: 7
+# 自動 merge しない依存の名前 (Dependabot の commit message の dependency-name)。影響の大きい依存を人が見るために使う。無ければ []。
+dependabot_automerge_exclude: []
+```
+
+- 運用:
+  - 結果 (merge した・見送りと理由) は、その workflow の run のサマリーに出る。PR にはコメントしない。
+  - 1 つの PR だけ止めるには `no-automerge` ラベルを付ける。
+  - 人が push した・GitHub の画面で base を取り込んだ PR は自動 merge しない。`@dependabot rebase` で Dependabot に作り直させると対象に戻る。
+  - major の更新、公開日時を確かめられない依存 (ghcr.io のイメージ、release の無い action、docker の digest だけの更新など) は人が merge する。
