@@ -119,6 +119,8 @@ interface Pr {
   registryStatus: number;
   /** `GET pulls/<n>` (merge の直前の読み直し) だけが返す、一覧の後に変わった値。 */
   fresh?: { draft?: boolean; labels?: string[]; state?: string; sha?: string };
+  /** `GET commits/tags/<tag>` が返す sha を版ごとに変える。無い版は、対象の版なら 2 の並び、他の版なら 1 の並び。 */
+  tagShas?: Record<string, string>;
   /** docker の tag の一覧を古い順に返す (実物は新しい順)。 */
   oldestFirst?: boolean;
 }
@@ -144,6 +146,7 @@ const message = (deps: { name: string; version: string; type?: string }[]) =>
 
 const patch = (removed: string, added: string) => `@@ -3,3 +3,3 @@\n context\n-${removed}\n+${added}\n context`;
 const digest = "a".repeat(64);
+const uvLock = (number: number) => `@@ -3,5 +3,5 @@\n [[package]]\n name = "py-pkg${number}"\n-version = "1.4.1"\n+version = "1.4.2"\n source = { registry = "https://pypi.org/simple" }`;
 
 /** 条件を全部満たす PR。cool は cooldown の日数。 */
 function basePr(kind: Kind, number: number, cool: number): Pr {
@@ -153,17 +156,23 @@ function basePr(kind: Kind, number: number, cool: number): Pr {
     npm: {
       eco: "npm_and_yarn",
       name: `@scope/pkg${number}`,
-      files: [{ filename: "package.json", status: "modified", patch: patch('"x": "1.4.1"', '"x": "1.4.2"') }, { filename: "web/package-lock.json", status: "modified", patch: patch("a", "b") }],
+      files: [{ filename: "package.json", status: "modified", patch: patch(`"@scope/pkg${number}": "^1.4.1"`, `"@scope/pkg${number}": "^1.4.2"`) }, { filename: "web/package-lock.json", status: "modified", patch: `@@ -5,7 +5,7 @@\n     },\n     "node_modules/@scope/pkg${number}": {\n-      "version": "1.4.1",\n+      "version": "1.4.2",\n       "dev": true,` }],
     },
-    bun: { eco: "bun", name: `pkg${number}`, files: [{ filename: "package.json", status: "modified", patch: patch("a", "b") }, { filename: "bun.lock", status: "modified", patch: patch("a", "b") }] },
-    uv: { eco: "uv", name: `Py_Pkg${number}`, files: [{ filename: "core/pyproject.toml", status: "modified", patch: patch("a", "b") }, { filename: "core/uv.lock", status: "modified", patch: patch("a", "b") }] },
-    pip: { eco: "pip", name: `pkg${number}`, files: [{ filename: "requirements-dev.txt", status: "modified", patch: patch("pkg==1.4.1", "pkg==1.4.2") }] },
+    bun: { eco: "bun", name: `pkg${number}`, files: [{ filename: "package.json", status: "modified", patch: patch("a", "b") }, { filename: "bun.lock", status: "modified", patch: patch(`    "pkg${number}": ["pkg${number}@1.4.1", "", {}, "sha512-a"],`, `    "pkg${number}": ["pkg${number}@1.4.2", "", {}, "sha512-b"],`) }] },
+    // lock だけが変わる更新: 名前は差分の文脈の行にあり、lock の綴り (PEP 503 で正規化したもの) は commit message の名前と違う。
+    uv: { eco: "uv", name: `Py_Pkg${number}`, files: [{ filename: "core/uv.lock", status: "modified", patch: uvLock(number) }] },
+    pip: { eco: "pip", name: `pkg${number}`, files: [{ filename: "requirements-dev.txt", status: "modified", patch: patch(`pkg${number}==1.4.1`, `pkg${number}[extra] == 1.4.2 ; python_version >= "3.12"`) }] },
     "deno-npm": {
       eco: "deno",
       name: `@scope/pkg${number}`,
       files: [{ filename: "deno.json", status: "modified", patch: patch(`"x": "npm:@scope/pkg${number}@1.4.1"`, `"x": "npm:@scope/pkg${number}@1.4.2"`) }, { filename: "deno.lock", status: "modified", patch: patch("a", "b") }],
     },
-    "deno-jsr": { eco: "deno", name: `@std/pkg${number}`, files: [{ filename: "deno.jsonc", status: "modified", patch: patch(`"x": "jsr:@std/pkg${number}@1.4.1"`, `"x": "jsr:@std/pkg${number}@^1.4.2"`) }] },
+    // 範囲で書くリポ: 固定する版は deno.lock の specifiers の値。
+    "deno-jsr": {
+      eco: "deno",
+      name: `@std/pkg${number}`,
+      files: [{ filename: "deno.jsonc", status: "modified", patch: patch(`"x": "jsr:@std/pkg${number}@^1.4.1"`, `"x": "jsr:@std/pkg${number}@^1.4.2"`) }, { filename: "deno.lock", status: "modified", patch: patch(`    "jsr:@std/pkg${number}@^1.4.1": "1.4.1",`, `    "jsr:@std/pkg${number}@^1.4.2": "1.4.2",`) }],
+    },
     actions: {
       eco: "github_actions",
       name: `owner/action${number}`,
@@ -272,6 +281,11 @@ function respond(w: World, method: string, host: string, path: string, q: URLSea
       return json({ total_count: all.length, workflow_runs: page(all, q) });
     }
     if ((g = m(/^\/repos\/([^/]+\/[^/]+)\/releases$/)) && method === "GET") return served(forRegistry("actions", g[1]), (p) => page(registryBody(p) as unknown[], q));
+    if ((g = m(/^\/repos\/([^/]+\/[^/]+)\/commits\/tags\/v([^/]+)$/)) && method === "GET") {
+      const p = forRegistry("actions", g[1]), v = g[2];
+      if (!p?.versions.some((x) => x.version === v)) return json({ message: `No commit found for SHA: tags/v${v}` }, 422);
+      return json({ sha: p.tagShas?.[v] ?? (v === p.dep.version ? "2" : "1").repeat(40) });
+    }
   } else if (method !== "GET") {
     // レジストリには GET しか送らない
   } else if (host === "registry.npmjs.org") {
@@ -425,8 +439,22 @@ const mutations: Record<string, Mutation> = {
   noUpdateType: { codes: ["update-type"], apply: (p) => p.commits.forEach((c) => c.message = message([{ ...p.dep }])) },
   extraFile: { codes: ["files"], apply: (p) => p.files.push({ filename: "src/index.ts", status: "modified", patch: patch("a", "b") }) },
   addedFile: { codes: ["files"], apply: (p) => p.files[0].status = "added" },
-  noUsesPatch: { codes: ["files"], only: ["actions"], apply: (p) => delete p.files[0].patch },
-  noRefPatch: { codes: ["registry"], only: ["deno-npm", "deno-jsr", "docker", "compose"], apply: (p) => delete p.files[0].patch },
+  noPatch: { codes: ["files"], apply: (p) => delete p.files.at(-1)!.patch },
+  // Dependabot が PR を作り直した後、commit message の YAML に古い版 (cooldown を過ぎたもの) が残った形。差分が固定するのは対象の版のまま。
+  staleMessage: { codes: ["diff"], apply: (p) => p.commits.forEach((c) => c.message = message([{ name: p.dep.name, version: `1.4.1${suffixOf(p)}`, type: "version-update:semver-patch" }])) },
+  noPin: { codes: ["diff", "files"], apply: (p) => p.files.forEach((f) => f.patch = patch("a", "b")) },
+  secondPin: {
+    codes: ["diff"],
+    only: ["npm", "pip", "deno-npm", "deno-jsr", "docker", "compose"],
+    apply: (p) => {
+      const n = p.dep.name;
+      p.files[0].patch += "\n+" + { npm: `"${n}": "1.4.3"`, pip: `${n}==1.4.3`, "deno-npm": `"y": "npm:${n}@1.4.3"`, "deno-jsr": `"y": "jsr:${n}@1.4.3"`, docker: `FROM ${n}:1.4.3-trixie`, compose: `    image: ${n}:1.4.3-trixie` }[p.kind as "npm"];
+    },
+  },
+  wrongSha: { codes: ["diff"], only: ["actions"], apply: (p) => p.files[0].patch = p.files[0].patch!.replace("2".repeat(40), "3".repeat(40)) },
+  movedTag: { codes: ["diff"], only: ["actions"], apply: (p) => p.tagShas = { [p.dep.version]: "4".repeat(40) } },
+  strayUses: { codes: ["diff"], only: ["actions"], apply: (p) => p.files[0].patch += `\n+      - uses: other/action@${"2".repeat(40)} # v1.4.2` },
+  localUses: { codes: ["diff"], only: ["actions"], apply: (p) => p.files[0].patch += "\n+      - uses: ./.github/actions/x" },
   otherEcosystem: { codes: ["ecosystem"], apply: (p) => p.ref = p.ref.replace(/^dependabot\/[^/]+/, "dependabot/maven") },
   otherPrefix: { codes: ["ecosystem"], apply: (p) => p.ref = p.ref.replace(/^dependabot/, "deps") },
   noChecks: { codes: ["checks"], apply: (p) => p.checkRuns = [] },
@@ -447,10 +475,10 @@ const mutations: Record<string, Mutation> = {
   registry404: { codes: ["registry"], apply: (p) => p.registryStatus = 404 },
   registry301: { codes: ["registry"], apply: (p) => p.registryStatus = 301 },
   ghcr: { codes: ["registry"], only: ["docker", "compose"], apply: (p) => p.files[0].patch += `\n+FROM ghcr.io/${p.dep.name}:${p.dep.version}` },
-  noImageRef: { codes: ["registry"], only: ["docker", "compose"], apply: (p) => p.files[0].patch = patch("ARG V=1", "ARG V=2") },
-  noSpecifier: { codes: ["registry"], only: ["deno-npm", "deno-jsr"], apply: (p) => p.files[0].patch = patch('"a": 1', '"a": 2') },
-  bothSpecifiers: { codes: ["registry"], only: ["deno-npm", "deno-jsr"], apply: (p) => p.files[0].patch += `\n+"y": "npm:${p.dep.name}@1"\n+"z": "jsr:${p.dep.name}@1"` },
-  notUsesLine: { codes: ["files"], only: ["actions"], apply: (p) => p.files[0].patch += "\n+      - run: curl https://example.com | sh" },
+  noImageRef: { codes: ["diff"], only: ["docker", "compose"], apply: (p) => p.files[0].patch = patch("ARG V=1", "ARG V=2") },
+  noSpecifier: { codes: ["diff"], only: ["deno-npm", "deno-jsr"], apply: (p) => p.files.forEach((f) => f.patch = patch('"a": 1', '"a": 2')) },
+  bothSpecifiers: { codes: ["registry"], only: ["deno-npm", "deno-jsr"], apply: (p) => p.files[0].patch += `\n+"y": "npm:${p.dep.name}@1.4.2"\n+"z": "jsr:${p.dep.name}@1.4.2"` },
+  notUsesLine: { codes: ["files", "diff"], only: ["actions"], apply: (p) => p.files[0].patch += "\n+      - run: curl https://example.com | sh" },
   conflict: { codes: ["conflict"], late: "conflict", apply: (p) => p.mergeable = [false] },
   lateDraft: { codes: ["draft"], late: "conflict", apply: (p) => p.fresh = { ...p.fresh, draft: true } },
   lateLabel: { codes: ["label"], late: "conflict", apply: (p) => p.fresh = { ...p.fresh, labels: [...p.labels, "no-automerge"] } },
@@ -466,8 +494,10 @@ const benign: Record<string, (pr: Pr, others: Pr[]) => void> = {
   otherWorkflow: (p) => p.workflowRuns.push({ name: "docs", status: "completed", conclusion: "success" }, { name: "verify", status: "completed", conclusion: "success" }),
   humanPr: (p, others) => others.push({ ...basePr("npm", p.number + 1000, 7), login: "alice", userType: "User", ref: "feature/x" }),
   fakeBot: (p, others) => others.push({ ...basePr("npm", p.number + 2000, 7), userType: "User" }),
-  largeDiff: (p) => {
-    if (["npm", "bun", "uv", "pip"].includes(p.kind)) for (const f of p.files) delete f.patch;
+  // 一緒に変わる間接の依存。
+  transitive: (p) => {
+    const extra = { npm: `    "node_modules/other": {\n+      "version": "9.9.9",\n+      "resolved": "https://registry.npmjs.org/other/-/other-9.9.9.tgz"`, bun: `    "other": ["other@9.9.9", "", {}, "sha512-c"],`, uv: `name = "other"\n+version = "9.9.9"`, pip: "other==9.9.9" }[p.kind as "npm"];
+    if (extra) p.files.at(-1)!.patch += `\n+${extra}`;
   },
   moreLabels: (p) => p.labels.push("no-automerge-not", "javascript"),
   oldVersions: (p) => p.versions.push({ version: `1.4.0${suffixOf(p)}`, at: 0 }, { version: `0.9.9${suffixOf(p)}`, at: now }, { version: "not-a-version", at: now }),
@@ -559,7 +589,7 @@ const examples: Promise<void>[] = [
   }),
   example("複数の依存 (group) は全部が条件を満たすときだけ merge する", async (check) => {
     const a = basePr("uv", 510, 7), b = basePr("uv", 511, 7);
-    const group = { ...a, commits: [{ ...a.commits[0], message: message([{ ...a.dep, type: "version-update:semver-minor" }, { ...b.dep, type: "version-update:semver-patch" }]) }] };
+    const group = { ...a, files: [{ ...a.files[0], patch: `${uvLock(510)}\n${uvLock(511)}` }], commits: [{ ...a.commits[0], message: message([{ ...a.dep, type: "version-update:semver-minor" }, { ...b.dep, type: "version-update:semver-patch" }]) }] };
     // b は一覧に出さず (Dependabot のものでない PR にする)、レジストリの中身だけを供える
     const shelf = (p: Pr): Pr => ({ ...p, login: "alice", userType: "User" });
     const r = await run([group, shelf(b)]);
@@ -602,10 +632,71 @@ const examples: Promise<void>[] = [
     for (const [n, version] of [[550, "1.4.2-rc.1"], [551, "latest"], [552, "1.4.2+build"]] as const) {
       const pr = basePr("npm", n, 7);
       pr.versions.push({ version, at: 0 });
+      pr.files[0].patch = patch("a", `"${pr.dep.name}": "${version}"`);
       pr.commits[0].message = message([{ name: pr.dep.name, version, type: "version-update:semver-patch" }]);
       const r = await run([pr]);
       check(clean(r) && skipped(r, n, "registry"), `${version} は見送る`, r);
     }
+  }),
+  example("sha で固定した再利用ワークフローの行を上げる PR は見送る", async (check) => {
+    // agent-sync の dependabot-automerge 部品が置く呼び出し側の `uses: ikeyan/agent-files/…@<sha>` を、Dependabot が上げた形。版が sha で、release と突き合わせられない。
+    const name = "ikeyan/agent-files/.github/workflows/dependabot-automerge.yml", version = "9986f16" + "0".repeat(33);
+    for (const [n, type] of [[570, "version-update:semver-patch"], [571, undefined]] as const) {
+      const pr = basePr("actions", n, 7);
+      pr.files = [{ filename: ".github/workflows/dependabot-automerge.yml", status: "modified", patch: patch(`    uses: ${name}@${"1".repeat(40)}`, `    uses: ${name}@${version}`) }];
+      pr.commits[0].message = message([{ name, version, type }]);
+      const r = await run([pr]);
+      check(clean(r) && skipped(r, n, type ? "registry" : "update-type"), `update-type が ${type ?? "無い"}`, r);
+    }
+  }),
+  example("package-lock.json だけが変わる更新は、node_modules の見出しの後の version で確かめる", async (check) => {
+    const lock = (name: string, v: string) => `@@ -5,7 +5,7 @@\n     },\n     "node_modules/${name}": {\n-      "version": "1.4.1",\n+      "version": "${v}",\n       "dev": true,`;
+    const ok = basePr("npm", 580, 7), stale = basePr("npm", 581, 7), nested = basePr("npm", 582, 7), unnamed = basePr("npm", 583, 7);
+    ok.files = [{ filename: "package-lock.json", status: "modified", patch: lock(ok.dep.name, "1.4.2") }];
+    stale.files = [{ filename: "package-lock.json", status: "modified", patch: lock(stale.dep.name, "1.4.3") }];
+    nested.files = [{ filename: "package-lock.json", status: "modified", patch: `${lock(nested.dep.name, "1.4.2")}\n${lock(`a/node_modules/${nested.dep.name}`, "1.0.0")}` }];
+    // 見出しが hunk に無い version の行は、どの依存のものか分からない。
+    unnamed.files = [{ filename: "package-lock.json", status: "modified", patch: patch('      "version": "1.4.1",', '      "version": "1.4.2",') }];
+    // 別の hunk の version の行と、名前が後ろだけ同じ見出しの後の version の行は、この依存のものでない。
+    const others = basePr("npm", 584, 7);
+    others.files = [{ filename: "package-lock.json", status: "modified", patch: `${lock(others.dep.name, "1.4.2")}\n${patch('      "version": "9.9.8",', '      "version": "9.9.9",')}\n${lock(`x/${others.dep.name}`, "9.9.9")}` }];
+    const r = await run([ok, stale, nested, unnamed, others]);
+    check(merged(r, 584), "別の hunk・別の名前の version の行は数えない", r);
+    check(clean(r) && merged(r, 580), "見出しの後の版が合えば merge する", r);
+    check(skipped(r, 581, "diff"), "版が違えば見送る", r);
+    check(skipped(r, 582, "diff"), "入れ子の同じ名前が別の版なら見送る", r);
+    check(skipped(r, 583, "diff"), "見出しの無い version の行は数えない", r);
+  }),
+  example("範囲は版を固定しない", async (check) => {
+    // lock だけが変わる deno の更新: 範囲の下限は対象の版より古く、解決済みの版が対象の版。
+    const lockOnly = basePr("deno-npm", 600, 7), resolvedOther = basePr("deno-npm", 601, 7), rangeOnly = basePr("npm", 602, 7), pyRange = basePr("pip", 603, 7);
+    const spec = (p: Pr, to: string) => [{ filename: "deno.lock", status: "modified", patch: patch(`    "npm:${p.dep.name}@^1.4.0": "1.4.1",`, `    "npm:${p.dep.name}@^1.4.0": "${to}",`) }];
+    lockOnly.files = spec(lockOnly, "1.4.2");
+    resolvedOther.files = spec(resolvedOther, "1.4.3");
+    rangeOnly.files = [{ filename: "package.json", status: "modified", patch: patch("a", `"${rangeOnly.dep.name}": "^1.4.2"`) }];
+    pyRange.files[0].patch = patch("a", `${pyRange.dep.name}>=1.4.2`);
+    const denoRange = basePr("deno-npm", 604, 7);
+    denoRange.files = [{ filename: "deno.json", status: "modified", patch: patch("a", `"x": "npm:${denoRange.dep.name}@^1.4.2"`) }];
+    const r = await run([lockOnly, resolvedOther, rangeOnly, pyRange, denoRange]);
+    check(skipped(r, 604, "diff"), "deno.json の範囲だけでは見送る", r);
+    check(clean(r) && merged(r, 600), "解決済みの版が対象の版なら merge する", r);
+    check(skipped(r, 601, "diff"), "解決済みの版が違えば見送る", r);
+    check(skipped(r, 602, "diff"), "package.json の範囲だけでは見送る", r);
+    check(skipped(r, 603, "diff"), "requirements の >= だけでは見送る", r);
+  }),
+  example("docker の tag は v も含めて完全一致で確かめる", async (check) => {
+    const pr = basePr("docker", 595, 7);
+    pr.files[0].patch = patch("FROM x", `FROM ${pr.dep.name}:v${pr.dep.version}`);
+    const r = await run([pr]);
+    check(clean(r) && skipped(r, 595, "diff"), "v の付いた tag は別の tag", r);
+  }),
+  example("tag で固定した action は ref の版で確かめる", async (check) => {
+    const tag = basePr("actions", 590, 7), major = basePr("actions", 591, 7);
+    tag.files[0].patch = patch(`      - uses: ${tag.dep.name}@v1.4.1`, `      - uses: ${tag.dep.name}/sub@v1.4.2`);
+    major.files[0].patch = patch(`      - uses: ${major.dep.name}@v1.4`, `      - uses: ${major.dep.name}@v1`);
+    const r = await run([tag, major]);
+    check(clean(r) && merged(r, 590), "ref が対象の版なら merge する", r);
+    check(skipped(r, 591, "diff"), "ref が対象の版でなければ見送る", r);
   }),
   example("環境変数の誤りは exit 2 で、何も問い合わせない", async (check) => {
     const cases: Record<string, string | undefined>[] = [
