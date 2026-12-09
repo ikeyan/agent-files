@@ -156,7 +156,7 @@ function basePr(kind: Kind, number: number, cool: number): Pr {
     npm: {
       eco: "npm_and_yarn",
       name: `@scope/pkg${number}`,
-      files: [{ filename: "package.json", status: "modified", patch: patch(`"@scope/pkg${number}": "^1.4.1"`, `"@scope/pkg${number}": "^1.4.2"`) }, { filename: "web/package-lock.json", status: "modified", patch: patch("a", "b") }],
+      files: [{ filename: "package.json", status: "modified", patch: patch(`"@scope/pkg${number}": "^1.4.1"`, `"@scope/pkg${number}": "^1.4.2"`) }, { filename: "web/package-lock.json", status: "modified", patch: `@@ -5,7 +5,7 @@\n     },\n     "node_modules/@scope/pkg${number}": {\n-      "version": "1.4.1",\n+      "version": "1.4.2",\n       "dev": true,` }],
     },
     bun: { eco: "bun", name: `pkg${number}`, files: [{ filename: "package.json", status: "modified", patch: patch("a", "b") }, { filename: "bun.lock", status: "modified", patch: patch(`    "pkg${number}": ["pkg${number}@1.4.1", "", {}, "sha512-a"],`, `    "pkg${number}": ["pkg${number}@1.4.2", "", {}, "sha512-b"],`) }] },
     // lock だけが変わる更新: 名前は差分の文脈の行にあり、lock の綴り (PEP 503 で正規化したもの) は commit message の名前と違う。
@@ -167,7 +167,12 @@ function basePr(kind: Kind, number: number, cool: number): Pr {
       name: `@scope/pkg${number}`,
       files: [{ filename: "deno.json", status: "modified", patch: patch(`"x": "npm:@scope/pkg${number}@1.4.1"`, `"x": "npm:@scope/pkg${number}@1.4.2"`) }, { filename: "deno.lock", status: "modified", patch: patch("a", "b") }],
     },
-    "deno-jsr": { eco: "deno", name: `@std/pkg${number}`, files: [{ filename: "deno.jsonc", status: "modified", patch: patch(`"x": "jsr:@std/pkg${number}@1.4.1"`, `"x": "jsr:@std/pkg${number}@^1.4.2"`) }] },
+    // 範囲で書くリポ: 固定する版は deno.lock の specifiers の値。
+    "deno-jsr": {
+      eco: "deno",
+      name: `@std/pkg${number}`,
+      files: [{ filename: "deno.jsonc", status: "modified", patch: patch(`"x": "jsr:@std/pkg${number}@^1.4.1"`, `"x": "jsr:@std/pkg${number}@^1.4.2"`) }, { filename: "deno.lock", status: "modified", patch: patch(`    "jsr:@std/pkg${number}@^1.4.1": "1.4.1",`, `    "jsr:@std/pkg${number}@^1.4.2": "1.4.2",`) }],
+    },
     actions: {
       eco: "github_actions",
       name: `owner/action${number}`,
@@ -443,7 +448,7 @@ const mutations: Record<string, Mutation> = {
     only: ["npm", "pip", "deno-npm", "deno-jsr", "docker", "compose"],
     apply: (p) => {
       const n = p.dep.name;
-      p.files[0].patch += "\n+" + { npm: `"${n}": "1.4.3"`, pip: `${n}>=1.4.3`, "deno-npm": `"y": "npm:${n}@1.4.3"`, "deno-jsr": `"y": "jsr:${n}@1.4.3"`, docker: `FROM ${n}:1.4.3-trixie`, compose: `    image: ${n}:1.4.3-trixie` }[p.kind as "npm"];
+      p.files[0].patch += "\n+" + { npm: `"${n}": "1.4.3"`, pip: `${n}==1.4.3`, "deno-npm": `"y": "npm:${n}@1.4.3"`, "deno-jsr": `"y": "jsr:${n}@1.4.3"`, docker: `FROM ${n}:1.4.3-trixie`, compose: `    image: ${n}:1.4.3-trixie` }[p.kind as "npm"];
     },
   },
   wrongSha: { codes: ["diff"], only: ["actions"], apply: (p) => p.files[0].patch = p.files[0].patch!.replace("2".repeat(40), "3".repeat(40)) },
@@ -471,7 +476,7 @@ const mutations: Record<string, Mutation> = {
   registry301: { codes: ["registry"], apply: (p) => p.registryStatus = 301 },
   ghcr: { codes: ["registry"], only: ["docker", "compose"], apply: (p) => p.files[0].patch += `\n+FROM ghcr.io/${p.dep.name}:${p.dep.version}` },
   noImageRef: { codes: ["diff"], only: ["docker", "compose"], apply: (p) => p.files[0].patch = patch("ARG V=1", "ARG V=2") },
-  noSpecifier: { codes: ["diff"], only: ["deno-npm", "deno-jsr"], apply: (p) => p.files[0].patch = patch('"a": 1', '"a": 2') },
+  noSpecifier: { codes: ["diff"], only: ["deno-npm", "deno-jsr"], apply: (p) => p.files.forEach((f) => f.patch = patch('"a": 1', '"a": 2')) },
   bothSpecifiers: { codes: ["registry"], only: ["deno-npm", "deno-jsr"], apply: (p) => p.files[0].patch += `\n+"y": "npm:${p.dep.name}@1.4.2"\n+"z": "jsr:${p.dep.name}@1.4.2"` },
   notUsesLine: { codes: ["files", "diff"], only: ["actions"], apply: (p) => p.files[0].patch += "\n+      - run: curl https://example.com | sh" },
   conflict: { codes: ["conflict"], late: "conflict", apply: (p) => p.mergeable = [false] },
@@ -661,6 +666,23 @@ const examples: Promise<void>[] = [
     check(skipped(r, 581, "diff"), "版が違えば見送る", r);
     check(skipped(r, 582, "diff"), "入れ子の同じ名前が別の版なら見送る", r);
     check(skipped(r, 583, "diff"), "見出しの無い version の行は数えない", r);
+  }),
+  example("範囲は版を固定しない", async (check) => {
+    // lock だけが変わる deno の更新: 範囲の下限は対象の版より古く、解決済みの版が対象の版。
+    const lockOnly = basePr("deno-npm", 600, 7), resolvedOther = basePr("deno-npm", 601, 7), rangeOnly = basePr("npm", 602, 7), pyRange = basePr("pip", 603, 7);
+    const spec = (p: Pr, to: string) => [{ filename: "deno.lock", status: "modified", patch: patch(`    "npm:${p.dep.name}@^1.4.0": "1.4.1",`, `    "npm:${p.dep.name}@^1.4.0": "${to}",`) }];
+    lockOnly.files = spec(lockOnly, "1.4.2");
+    resolvedOther.files = spec(resolvedOther, "1.4.3");
+    rangeOnly.files = [{ filename: "package.json", status: "modified", patch: patch("a", `"${rangeOnly.dep.name}": "^1.4.2"`) }];
+    pyRange.files[0].patch = patch("a", `${pyRange.dep.name}>=1.4.2`);
+    const denoRange = basePr("deno-npm", 604, 7);
+    denoRange.files = [{ filename: "deno.json", status: "modified", patch: patch("a", `"x": "npm:${denoRange.dep.name}@^1.4.2"`) }];
+    const r = await run([lockOnly, resolvedOther, rangeOnly, pyRange, denoRange]);
+    check(skipped(r, 604, "diff"), "deno.json の範囲だけでは見送る", r);
+    check(clean(r) && merged(r, 600), "解決済みの版が対象の版なら merge する", r);
+    check(skipped(r, 601, "diff"), "解決済みの版が違えば見送る", r);
+    check(skipped(r, 602, "diff"), "package.json の範囲だけでは見送る", r);
+    check(skipped(r, 603, "diff"), "requirements の >= だけでは見送る", r);
   }),
   example("docker の tag は v も含めて完全一致で確かめる", async (check) => {
     const pr = basePr("docker", 595, 7);

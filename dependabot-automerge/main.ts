@@ -41,9 +41,10 @@
  *
  * 差分の版 (条件 3)。差分の足した行から、依存に固定する版を全部読む。1 つも読めないか、commit message の版と違うものが 1 つでもあれば見送る。
  *   読む形 (これ以外の形でだけ固定する更新は、読めないので見送る):
- *   - npm_and_yarn・bun: `"<名前>": "<範囲>"` の行 (package.json、lock の中の依存の表。範囲の先頭の ^ ~ >= = は除く)。`"…node_modules/<名前>": {` の行の後の `"version": "<版>"` の行 (package-lock.json)。`"<名前>": ["<名前>@<版>"` の行 (bun.lock)。
- *   - pip・uv: `name = "<名前>"` の行の後の `version = "<版>"` の行 (uv.lock・poetry.lock)。`<名前>==<版>` (=== ~= >= も) の形 (pyproject.toml・requirements)。`name = "<名前>", specifier = "==<版>"` (uv.lock)。名前は PEP 503 の正規化で比べる。
- *   - deno: `npm:<名前>@<版>`・`jsr:<名前>@<版>` (版の先頭の ^ ~ は除く)。
+ *   範囲 (^1.2.3・~1.2・>=1.2 など) は版を固定しないので読まない。範囲で書くリポの版は、lock の解決済みの版から読む (lock が無いか、lock の形を読めなければ見送り)。
+ *   - npm_and_yarn・bun: `"<名前>": "<版>"` の行 (package.json、lock の中の依存の表)。`"…node_modules/<名前>": {` の行の後の `"version": "<版>"` の行 (package-lock.json)。`"<名前>": ["<名前>@<版>"` の行 (bun.lock)。
+ *   - pip・uv: `name = "<名前>"` の行の後の `version = "<版>"` の行 (uv.lock・poetry.lock)。`<名前>==<版>` (=== も) の形 (pyproject.toml・requirements)。`name = "<名前>", specifier = "==<版>"` (uv.lock)。名前は PEP 503 の正規化で比べる。
+ *   - deno: `"npm:<名前>@<範囲>": "<版>"` の行の値 (deno.lock の specifiers。jsr: も)。それ以外の行の `npm:<名前>@<版>`・`jsr:<名前>@<版>`。
  *   - docker・docker_compose: `[<ホストなど>/]<名前>:<tag>[@sha256:…]` のイメージ参照の tag。
  *   - github_actions: `uses: <owner>/<repo>[/<パス>]@<ref>` の ref (owner/repo が依存の名前の先頭 2 成分と同じ行。大文字小文字は区別しない)。足した行は全部、commit message のどれかの依存のものであること。
  *     ref が 40 桁の sha なら、対象の版の release の tag が指す commit (`GET commits/tags/<tag>`) と同じであること。行末のコメント (`# v1.2.3`) は読まない。
@@ -273,12 +274,16 @@ function blockPins(lines: Line[], header: RegExp, reset: RegExp, version: RegExp
 /** 差分が name に固定する版の全部 (先頭の「差分の版」)。 */
 type Pins = (lines: Line[], name: string) => string[];
 
+/** 範囲 (^1.2.3・~1.2・>=1・1.x・* など) は版を固定しない。固定するのは lock の解決済みの版。 */
+const isRange = (v: string) => !/^v?[0-9]+(\.[0-9]+)*([-+.][0-9A-Za-z.+-]*)?$/.test(v) || /(^|\.)[xX*]($|\.)/.test(v);
+
 const nodePins: Pins = (lines, name) => {
   const out = blockPins(lines, /^\s*"(.*node_modules\/.*)": \{$/, /^\s*"[^"]*": \{$/, /^\s*"version": "([^"]*)",?$/, (key) => key.split("node_modules/").at(-1) === name);
   for (const t of addedOf(lines)) {
     const m = /^\s*"([^"]+)": (\[)?"([^"]*)"/.exec(t);
     if (!m || m[1] !== name) continue;
-    out.push(m[2] ? (m[3].startsWith(`${name}@`) ? m[3].slice(name.length + 1) : m[3]) : m[3].replace(/^(\^|~|>=|=)\s*/, ""));
+    if (m[2]) out.push(m[3].startsWith(`${name}@`) ? m[3].slice(name.length + 1) : m[3]);
+    else if (!isRange(m[3])) out.push(m[3]);
   }
   return out;
 };
@@ -288,14 +293,20 @@ const pythonPins: Pins = (lines, name) => {
   const same = (n: string) => pep503(n) === pep503(name);
   const out = blockPins(lines, /^name = "([^"]+)"$/, /^\[/, /^version = "([^"]*)"$/, same);
   for (const t of addedOf(lines)) {
-    for (const m of t.matchAll(/(?<![A-Za-z0-9._-])([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*(?:===?|~=|>=)\s*([A-Za-z0-9][A-Za-z0-9.!+_-]*)/g)) if (same(m[1])) out.push(m[2]);
-    for (const m of t.matchAll(/name = "([^"]+)", specifier = "(?:===?|~=|>=)\s*([^",]+)"/g)) if (same(m[1])) out.push(m[2]);
+    for (const m of t.matchAll(/(?<![A-Za-z0-9._-])([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*===?\s*([A-Za-z0-9][A-Za-z0-9.!+_-]*)/g)) if (same(m[1])) out.push(m[2]);
+    for (const m of t.matchAll(/name = "([^"]+)", specifier = "===?\s*([^",]+)"/g)) if (same(m[1])) out.push(m[2]);
   }
   return out;
 };
 
 const specifier = /(?<![A-Za-z0-9_.-])(npm|jsr):((?:@[^/@\s"']+\/)?[^/@\s"']+)@([^"'\s/]+)/g;
-const denoPins: Pins = (lines, name) => addedOf(lines).flatMap((t) => [...t.matchAll(specifier)]).filter((m) => m[2] === name).map((m) => m[3].replace(/^[\^~]/, ""));
+const denoPins: Pins = (lines, name) =>
+  addedOf(lines).flatMap((t) => {
+    // deno.lock の specifiers の行 `"npm:<名前>@<範囲>": "<解決済みの版>"` は、値が固定する版。
+    const resolved = /^\s*"(?:npm|jsr):((?:@[^/@\s"']+\/)?[^/@\s"']+)@[^"]*": "([^"]*)",?$/.exec(t);
+    if (resolved) return resolved[1] === name ? [resolved[2]] : [];
+    return [...t.matchAll(specifier)].filter((m) => m[2] === name && !isRange(m[3])).map((m) => m[3]);
+  });
 
 /** 足した行の中の、name のイメージ参照 (`[<接頭辞>/]<名前>:<tag>`)。接頭辞はレジストリのホストなど。 */
 function imageRefs(lines: Line[], name: string): { prefix: string; tag: string }[] {

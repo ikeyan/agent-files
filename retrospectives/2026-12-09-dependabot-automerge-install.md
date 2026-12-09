@@ -10,6 +10,7 @@
 
 - commit message の版を、差分が固定する版と突き合わせずに信じていた。ikeyan/music-analyzer#63 (group の PR を Dependabot が作り直したもの) は、commit message の YAML が harden-runner 2.22.1・claude-code-action 1.0.247 で、差分は v2.23.0 の commit と別の commit を固定していた。cooldown を確かめる版が、merge する版と別になる。
   - 差分の足した行から依存ごとに固定する版を読み、commit message の版と違うか、読めなければ見送る形にした (main.ts の先頭の「差分の版」)。github_actions の sha の固定は、release の tag が指す commit と突き合わせる (行末のコメントは信じない)。
+  - 最初の版は、範囲 (`^1.4.2`・`>=1.4.2`) の下限を固定する版として読んでいた (Codex の指摘。PR #47 の r4853320557: deno.lock の `"npm:fast-check@^4.10.1": "4.10.2"` を 4.10.1 と読み、正しい PR を見送る)。範囲は版を固定しないので読まず、lock の解決済みの版を読む形にした。deno だけでなく npm と Python の範囲も同じ規則に揃えた。
   - #46 では「大きい差分で `patch` が無い lock」を見送らない形に緩めていた。見えない行が何を固定するか分からないので、全部の ecosystem で見送りに戻した。
   - 原因は、#46 の実測が「commit message の形」を読んだだけで、「commit message と差分が一致する」を別の命題として確かめなかったこと。外から来る 2 つの記述 (メタデータと中身) が同じものを指すという前提は、片方からもう片方を導けるかを実物で確かめる。
 - setup-repo の 8 節の導入は、`9986f16` より前に固定したリポで書いてあるとおりに進めると落ちた。部品が sync.sh の新しい引数 (`agent_sync_sha`) に頼るのに、起動するのはリポに今ある古い sync.sh だった。手順を 2 回の起動に分け、部品の問いの文言 (archetect の失敗にそのまま出る) に直し方を書いた。
