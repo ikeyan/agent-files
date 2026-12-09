@@ -6,9 +6,11 @@
  *   1. PR の作者が dependabot[bot] (type は Bot) で、head が同じリポにあり、コミットは 1 つで、それが head の sha・作者 dependabot[bot]・committer web-flow・署名が検証済み。
  *      人が push した・GitHub の画面で base を取り込んだ PR は、コミットが増えるか作者が変わるので外れる。
  *   2. commit message の `updated-dependencies` (dependabot/fetch-metadata が update-type を読むのと同じ YAML の断片) の全部の依存で、update-type が version-update:semver-patch か version-update:semver-minor。update-type の無い依存 (docker の digest だけの更新など) は外れる。
- *   3. 変わったファイルは全部 status が modified で、ecosystem ごとの下の表の名前。github_actions はさらに、足した行・消した行が全部 `uses:` の行 (API が差分を返さない大きさなら見送る)。
+ *   3. 変わったファイルは全部 status が modified で、ecosystem ごとの下の表の名前。API が差分を返さないファイル (大きすぎる差分) があれば見送る。github_actions はさらに、足した行・消した行が全部 `uses:` の行。
+ *      commit message の各依存の版が、差分がその依存に固定する版と一致する (下の「差分の版」)。条件 5・6 で確かめるのは commit message の版なので、差分と食い違えば、merge するものと別の版を確かめることになる。
+ *      Dependabot が PR を作り直すと、commit message の YAML に古い版が残ることがある (ikeyan/music-analyzer#63: YAML は harden-runner 2.22.1、差分は v2.23.0 の commit)。
  *   4. head の sha の check run (再実行で置き換えられたものを除く最新) が 1 つ以上あり、全部 completed で conclusion が success・neutral・skipped。commit status は全部の context の最新が success。
- *      AUTOMERGE_REQUIRED_WORKFLOWS の各名前について、その名前の workflow run が head の sha に 1 つ以上あり、全部 completed で success。
+ *      AUTOMERGE_REQUIRED_WORKFLOWS の各名前について、その名前の workflow run が head の sha に 1 つ以上あり、全部 completed で success。job が全部 skip された run は conclusion が skipped なので、PR で job が走らない workflow は必須にできない。
  *      check run は誰でもいつでも足せて集合が閉じないので、「全部成功」だけでは CI がまだ登録されていない瞬間を通す。必須の名前がそれを塞ぐ (canon: facts/github/check-runs-set-is-open)。
  *   5. 各依存の対象の版が、レジストリの公開日時で AUTOMERGE_COOLDOWN_DAYS 日以上前。Dependabot の cooldown は security update に効かない (canon: facts/dependabot/cooldown-exempts-security-updates) ので、ここで確かめる。
  *   6. 同じ major の中に、対象より新しく、公開から AUTOMERGE_COOLDOWN_DAYS 日経っていない版が無い (新しい版が、対象の版の不具合を直したものかもしれない)。
@@ -36,6 +38,18 @@
  *   - Docker Hub: tag の `last_updated`。Dependabot の依存の名前はレジストリのホストを持たない (`ghcr.io/astral-sh/uv` も `astral-sh/uv`) ので、足した行の `<名前>:<版>` で終わるイメージ参照を全部見て、どれも接頭辞が空か `docker.io/` のときだけ Docker Hub とみなす。
  *     tag は push し直せるので、`last_updated` は「その tag が最後に変わった時刻」で、作り直しの続くイメージは見送りが続く。
  *     新しい版は `ordering=last_updated` (新しい順) の一覧を cooldown の境まで読む。順序が新しい順でなければ確かめられない扱い。
+ *
+ * 差分の版 (条件 3)。差分の足した行から、依存に固定する版を全部読む。1 つも読めないか、commit message の版と違うものが 1 つでもあれば見送る。
+ *   読む形 (これ以外の形でだけ固定する更新は、読めないので見送る):
+ *   - npm_and_yarn・bun: `"<名前>": "<範囲>"` の行 (package.json、lock の中の依存の表。範囲の先頭の ^ ~ >= = は除く)。`"…node_modules/<名前>": {` の行の後の `"version": "<版>"` の行 (package-lock.json)。`"<名前>": ["<名前>@<版>"` の行 (bun.lock)。
+ *   - pip・uv: `name = "<名前>"` の行の後の `version = "<版>"` の行 (uv.lock・poetry.lock)。`<名前>==<版>` (=== ~= >= も) の形 (pyproject.toml・requirements)。`name = "<名前>", specifier = "==<版>"` (uv.lock)。名前は PEP 503 の正規化で比べる。
+ *   - deno: `npm:<名前>@<版>`・`jsr:<名前>@<版>` (版の先頭の ^ ~ は除く)。
+ *   - docker・docker_compose: `[<ホストなど>/]<名前>:<tag>[@sha256:…]` のイメージ参照の tag。
+ *   - github_actions: `uses: <owner>/<repo>[/<パス>]@<ref>` の ref (owner/repo が依存の名前の先頭 2 成分と同じ行。大文字小文字は区別しない)。足した行は全部、commit message のどれかの依存のものであること。
+ *     ref が 40 桁の sha なら、対象の版の release の tag が指す commit (`GET commits/tags/<tag>`) と同じであること。行末のコメント (`# v1.2.3`) は読まない。
+ *   「後の」は同じ hunk の中で、間に別の見出し (JSON の `"…": {`、TOML の `[…]`) が無いこと。見出しは足した行でなくてよい (差分の前後の文脈の行)。
+ *   版は文字列として比べる (先頭の v は無視。docker の tag は v も含めて完全一致)。
+ *   lock の中で一緒に変わる間接の依存の版は読まない (確かめるのは commit message が挙げる依存だけ)。
  *
  * 版の比較 (条件 6):
  *   - 版は `v` (任意)・数字の成分を `.` で繋いだもの・残り、の形に読む。読めない版は比べない (対象が読めなければ見送る)。成分は数として比べ、足りない成分は 0 (1.2 と 1.2.0 は等しい)。
@@ -65,6 +79,7 @@
  *
  * 外部の契約の出典 (2026-12-09 に読んだ・測ったもの。canon に無いものはここに書く):
  *   - update-type の出どころ: dependabot/fetch-metadata の ecfb3c2 の src/dependabot/update_metadata.ts (commit message の YAML の断片) と verified_commits.ts (作者と署名の検査)。この action 自体は event の payload に pull_request が要り、workflow_run・schedule では使えない。
+ *   - commit message の YAML の版が差分と食い違うこと: ikeyan/music-analyzer#63 の実物 (2026-12-09)。tag から commit を引く `GET /repos/{owner}/{repo}/commits/tags/<tag>` は、実物 (step-security/harden-runner の v2.23.0、無い tag は 422) と REST の description の commit-ref。
  *   - commit message の形、committer が web-flow であること、ブランチ名の ecosystem、docker の依存の名前がホストを持たないこと: ikeyan の各リポの Dependabot の PR の実物。
  *   - Dependabot の deno が引くのは JSR と npm だけ: docs の Dependabot supported ecosystems。
  *   - 各 API に要る権限: docs の Permissions required for GitHub Apps。
@@ -229,6 +244,78 @@ function newerInMajor(style: Style, t: Version, c: Version): boolean {
   return d > 0 || (d === 0 && c.rest !== "");
 }
 
+// ---- 差分の版 ----
+
+/** 差分の 1 行。消した行は持たない。新しいファイルの順で、hunk とファイルの境に "@" が入る。 */
+interface Line {
+  kind: "+" | " " | "@";
+  text: string;
+}
+const addedOf = (lines: Line[]) => lines.filter((l) => l.kind === "+").map((l) => l.text);
+const bare = (v: string) => v.replace(/^v/, "");
+
+/** 見出しの行の後 (同じ hunk の中、別の見出しの前) の足した版の行から、見出しが same のものの版を読む。reset は、名前を持たない見出し。 */
+function blockPins(lines: Line[], header: RegExp, reset: RegExp, version: RegExp, same: (key: string) => boolean): string[] {
+  const out: string[] = [];
+  let current: string | undefined;
+  for (const l of lines) {
+    const h = l.kind === "@" ? null : header.exec(l.text);
+    if (h) current = h[1];
+    else if (l.kind === "@" || reset.test(l.text)) current = undefined;
+    else if (l.kind === "+" && current !== undefined && same(current)) {
+      const v = version.exec(l.text);
+      if (v) out.push(v[1]);
+    }
+  }
+  return out;
+}
+
+/** 差分が name に固定する版の全部 (先頭の「差分の版」)。 */
+type Pins = (lines: Line[], name: string) => string[];
+
+const nodePins: Pins = (lines, name) => {
+  const out = blockPins(lines, /^\s*"(.*node_modules\/.*)": \{$/, /^\s*"[^"]*": \{$/, /^\s*"version": "([^"]*)",?$/, (key) => key.split("node_modules/").at(-1) === name);
+  for (const t of addedOf(lines)) {
+    const m = /^\s*"([^"]+)": (\[)?"([^"]*)"/.exec(t);
+    if (!m || m[1] !== name) continue;
+    out.push(m[2] ? (m[3].startsWith(`${name}@`) ? m[3].slice(name.length + 1) : m[3]) : m[3].replace(/^(\^|~|>=|=)\s*/, ""));
+  }
+  return out;
+};
+
+const pep503 = (n: string) => n.toLowerCase().replace(/[-_.]+/g, "-");
+const pythonPins: Pins = (lines, name) => {
+  const same = (n: string) => pep503(n) === pep503(name);
+  const out = blockPins(lines, /^name = "([^"]+)"$/, /^\[/, /^version = "([^"]*)"$/, same);
+  for (const t of addedOf(lines)) {
+    for (const m of t.matchAll(/(?<![A-Za-z0-9._-])([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*(?:===?|~=|>=)\s*([A-Za-z0-9][A-Za-z0-9.!+_-]*)/g)) if (same(m[1])) out.push(m[2]);
+    for (const m of t.matchAll(/name = "([^"]+)", specifier = "(?:===?|~=|>=)\s*([^",]+)"/g)) if (same(m[1])) out.push(m[2]);
+  }
+  return out;
+};
+
+const specifier = /(?<![A-Za-z0-9_.-])(npm|jsr):((?:@[^/@\s"']+\/)?[^/@\s"']+)@([^"'\s/]+)/g;
+const denoPins: Pins = (lines, name) => addedOf(lines).flatMap((t) => [...t.matchAll(specifier)]).filter((m) => m[2] === name).map((m) => m[3].replace(/^[\^~]/, ""));
+
+/** 足した行の中の、name のイメージ参照 (`[<接頭辞>/]<名前>:<tag>`)。接頭辞はレジストリのホストなど。 */
+function imageRefs(lines: Line[], name: string): { prefix: string; tag: string }[] {
+  return addedOf(lines).flatMap((l) => l.split(/[\s"'=]+/)).flatMap((tok) => {
+    const ref = tok.replace(/@sha256:[0-9a-f]{64}$/, ""), i = ref.lastIndexOf(":");
+    const repo = ref.slice(0, i), tag = ref.slice(i + 1);
+    if (i < 1 || !/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/.test(tag) || !(repo === name || repo.endsWith(`/${name}`))) return [];
+    return [{ prefix: repo.slice(0, -name.length), tag }];
+  });
+}
+const imagePins: Pins = (lines, name) => imageRefs(lines, name).map((r) => r.tag);
+
+/** `uses:` の行の `<owner>/<repo>` (小文字) と ref。この形でなければ undefined。 */
+function usesOf(text: string): { repo: string; ref: string } | undefined {
+  const m = /^\s*(?:-\s+)?uses:\s*["']?([^\s"'#@/]+\/[^\s"'#@/]+)(?:\/[^\s"'#@]*)?@([^\s"'#]+)/.exec(text);
+  return m ? { repo: m[1].toLowerCase(), ref: m[2] } : undefined;
+}
+const repoOf = (name: string) => name.split("/").slice(0, 2).join("/").toLowerCase();
+const actionPins: Pins = (lines, name) => addedOf(lines).flatMap((t) => usesOf(t) ?? []).filter((u) => u.repo === repoOf(name)).map((u) => u.ref);
+
 // ---- レジストリ ----
 
 interface Entry {
@@ -276,17 +363,19 @@ const actions: Lookup = async (name) => {
   return releases.filter((r) => r?.draft === false).map((r) => ({ version: String(r.tag_name), at: time(r.published_at), inactive: r.prerelease !== false }));
 };
 
-/** 足した行の中の、`<名前>:<版>` で終わるイメージ参照の接頭辞 (レジストリのホストなど)。 */
-function imagePrefixes(added: string[], name: string, version: string): string[] {
-  const suffix = `${name}:${version}`;
-  return added.flatMap((l) => l.split(/[\s"'=]+/))
-    .map((tok) => tok.replace(/@sha256:[0-9a-f]{64}$/, ""))
-    .filter((tok) => tok === suffix || tok.endsWith(`/${suffix}`))
-    .map((tok) => tok.slice(0, -suffix.length));
+/** release の tag が指す commit の sha。引けなければ undefined。name は actions が形を確かめたもの。 */
+async function tagCommit(name: string, tag: string): Promise<string | undefined> {
+  if (!/^[A-Za-z0-9_.-]+$/.test(tag) || /^\.+$/.test(tag)) return undefined;
+  const path = `/repos/${repoOf(name)}/commits/tags/${tag}`;
+  const { status, json } = await request("github", path);
+  if (status === 200) return typeof (json as Json)?.sha === "string" ? (json as Json).sha : undefined;
+  // 422: その名前の tag が無い。
+  if (status === 404 || status === 422 || (status >= 300 && status < 400)) return undefined;
+  throw new HttpError(`GET ${hosts.github}${path}: ${status} ${JSON.stringify(json).slice(0, 200)}`);
 }
 
-const docker = (added: string[]): Lookup => async (name, version) => {
-  const prefixes = imagePrefixes(added, name, version);
+const docker = (lines: Line[]): Lookup => async (name, version) => {
+  const prefixes = imageRefs(lines, name).filter((r) => r.tag === version).map((r) => r.prefix);
   if (!prefixes.length) return "差分に <名前>:<版> の形のイメージ参照が無い";
   const foreign = prefixes.find((p) => p !== "" && p !== "docker.io/");
   if (foreign !== undefined) return `Docker Hub のイメージでない (${code(foreign)})`;
@@ -317,10 +406,10 @@ const docker = (added: string[]): Lookup => async (name, version) => {
 };
 
 /** deno.json は npm と JSR の両方を引けるので、足した行の指定子で決める。 */
-const deno = (added: string[]): Lookup => (name, version) => {
+const deno = (lines: Line[]): Lookup => (name, version) => {
   const found = new Set<string>();
-  for (const l of added) {
-    for (const m of l.matchAll(/(?<![A-Za-z0-9_.-])(npm|jsr):([^"'\s]+?)@/g)) if (m[2] === name) found.add(m[1]);
+  for (const l of addedOf(lines)) {
+    for (const m of l.matchAll(specifier)) if (m[2] === name) found.add(m[1]);
   }
   if (found.size !== 1) return Promise.resolve("差分の指定子 (npm:・jsr:) からレジストリが 1 つに決まらない");
   return (found.has("npm") ? npm : jsr)(name, version);
@@ -332,18 +421,19 @@ interface Ecosystem {
   /** あれば、足した行・消した行 (先頭の + - を除いたもの) が全部これに合うこと。 */
   line?: RegExp;
   style: Style;
-  lookup: (added: string[]) => Lookup;
+  pins: Pins;
+  lookup: (lines: Line[]) => Lookup;
 }
 const base = (names: string) => new RegExp(`(^|/)(${names})$`);
 const ecosystems: Record<string, Ecosystem> = Object.assign(Object.create(null), {
-  npm_and_yarn: { file: base("package\\.json|package-lock\\.json|npm-shrinkwrap\\.json|yarn\\.lock|pnpm-lock\\.yaml|pnpm-workspace\\.yaml"), style: "semver", lookup: () => npm },
-  bun: { file: base("package\\.json|bun\\.lock"), style: "semver", lookup: () => npm },
-  pip: { file: base("pyproject\\.toml|uv\\.lock|poetry\\.lock|Pipfile|Pipfile\\.lock|requirements[A-Za-z0-9._-]*\\.txt"), style: "pep440", lookup: () => pypi },
-  uv: { file: base("pyproject\\.toml|uv\\.lock|poetry\\.lock|Pipfile|Pipfile\\.lock|requirements[A-Za-z0-9._-]*\\.txt"), style: "pep440", lookup: () => pypi },
-  deno: { file: base("deno\\.jsonc?|deno\\.lock"), style: "semver", lookup: deno },
-  github_actions: { file: /^\.github\/workflows\/[^/]+\.ya?ml$/, line: /^\s*(-\s+)?uses:\s*\S+(\s+#.*)?\s*$/, style: "semver", lookup: () => actions },
-  docker: { file: base("(Dockerfile|Containerfile)[A-Za-z0-9._-]*|[A-Za-z0-9._-]+\\.dockerfile"), style: "docker", lookup: docker },
-  docker_compose: { file: base("(docker-)?compose[A-Za-z0-9._-]*\\.ya?ml"), style: "docker", lookup: docker },
+  npm_and_yarn: { file: base("package\\.json|package-lock\\.json|npm-shrinkwrap\\.json|yarn\\.lock|pnpm-lock\\.yaml|pnpm-workspace\\.yaml"), style: "semver", pins: nodePins, lookup: () => npm },
+  bun: { file: base("package\\.json|bun\\.lock"), style: "semver", pins: nodePins, lookup: () => npm },
+  pip: { file: base("pyproject\\.toml|uv\\.lock|poetry\\.lock|Pipfile|Pipfile\\.lock|requirements[A-Za-z0-9._-]*\\.txt"), style: "pep440", pins: pythonPins, lookup: () => pypi },
+  uv: { file: base("pyproject\\.toml|uv\\.lock|poetry\\.lock|Pipfile|Pipfile\\.lock|requirements[A-Za-z0-9._-]*\\.txt"), style: "pep440", pins: pythonPins, lookup: () => pypi },
+  deno: { file: base("deno\\.jsonc?|deno\\.lock"), style: "semver", pins: denoPins, lookup: deno },
+  github_actions: { file: /^\.github\/workflows\/[^/]+\.ya?ml$/, line: /^\s*(-\s+)?uses:\s*\S+(\s+#.*)?\s*$/, style: "semver", pins: actionPins, lookup: () => actions },
+  docker: { file: base("(Dockerfile|Containerfile)[A-Za-z0-9._-]*|[A-Za-z0-9._-]+\\.dockerfile"), style: "docker", pins: imagePins, lookup: docker },
+  docker_compose: { file: base("(docker-)?compose[A-Za-z0-9._-]*\\.ya?ml"), style: "docker", pins: imagePins, lookup: docker },
 });
 
 // ---- 判定 ----
@@ -387,49 +477,65 @@ function dependencies(message: unknown, reasons: string[]): Dep[] {
   return deps;
 }
 
-/** 変わったファイルを検査し、足した行を返す。 */
-function changedLines(eco: Ecosystem, files: Json[], reasons: string[]): string[] {
-  const added: string[] = [];
+/** 変わったファイルを検査し、差分の行を返す。 */
+function changedLines(eco: Ecosystem, files: Json[], reasons: string[]): Line[] {
+  const lines: Line[] = [];
   if (!files.length) reasons.push("files: 変わったファイルが無い");
   for (const f of files) {
     if (f?.status !== "modified" || typeof f.filename !== "string" || !eco.file.test(f.filename)) {
       reasons.push(`files: ${code(f?.filename)} (${code(f?.status)}) は、この ecosystem の更新で変わってよいファイルでない`);
       continue;
     }
-    // 大きい差分 (lock など) は API が patch を返さない。行を確かめる ecosystem でだけ見送り、他は足した行が無いものとして進む (レジストリを足した行で決める ecosystem は、そこで決まらずに見送る)。
+    // 大きい差分 (lock など) は API が patch を返さない。見えない行が何を固定するか分からないので見送る。
     if (typeof f.patch !== "string") {
-      if (eco.line) reasons.push(`files: ${code(f.filename)} の差分が読めない (大きすぎる) ので、uses: の行だけかを確かめられない`);
+      reasons.push(`files: ${code(f.filename)} の差分が読めない (大きすぎる) ので、変わった行を確かめられない`);
       continue;
     }
     for (const l of f.patch.split("\n")) {
-      if (l[0] !== "+" && l[0] !== "-") continue;
-      if (eco.line && !eco.line.test(l.slice(1))) reasons.push(`files: ${code(f.filename)} が uses: の行でない行を変えている (${code(l)})`);
-      if (l[0] === "+") added.push(l.slice(1));
+      if (l[0] === "@") lines.push({ kind: "@", text: "" });
+      if ((l[0] === "+" || l[0] === "-") && eco.line && !eco.line.test(l.slice(1))) reasons.push(`files: ${code(f.filename)} が uses: の行でない行を変えている (${code(l)})`);
+      if (l[0] === "+" || l[0] === " ") lines.push({ kind: l[0], text: l.slice(1) });
     }
   }
-  return added;
+  return lines;
 }
 
 const day = (ms: number) => new Date(ms).toISOString();
 
 /** 条件 5・6。 */
-async function ages(eco: Ecosystem, dep: Dep, added: string[], reasons: string[]) {
+async function ages(eco: Ecosystem, dep: Dep, lines: Line[], reasons: string[]) {
   const subject = `${code(dep.name)} ${code(dep.version)}`;
+
   const t = parseVersion(dep.version);
   if (!t || (eco.style !== "docker" && t.rest !== "")) {
     reasons.push(`registry: ${subject} は版の形が読めないか、prerelease`);
     return;
   }
-  const entries = await eco.lookup(added)(dep.name, dep.version);
+  // 条件 3 の「差分の版」。sha の ref は、対象の版の release が決まってから下で突き合わせる。
+  const pins = eco.pins(lines, dep.name);
+  const shas = eco.pins === actionPins ? pins.filter((p) => /^[0-9a-f]{40}$/.test(p)) : [];
+  const other = pins.find((p) => !shas.includes(p) && (eco.style === "docker" ? p !== dep.version : bare(p) !== bare(dep.version)));
+  if (!pins.length || other !== undefined) {
+    reasons.push(`diff: ${subject} (commit message の版) を差分で確かめられない: ${other === undefined ? "差分に、この依存の版を固定する読める形の行が無い" : `差分は ${code(other)} を固定している`}`);
+    return;
+  }
+  const entries = await eco.lookup(lines)(dep.name, dep.version);
   if (typeof entries === "string") {
     reasons.push(`registry: ${subject} の公開日時を確かめられない: ${entries}`);
     return;
   }
-  const bare = (v: string) => v.replace(/^v/, "");
   const targets = entries.filter((e) => bare(e.version) === bare(dep.version));
   if (targets.length !== 1 || targets[0].inactive || Number.isNaN(targets[0].at)) {
     reasons.push(`registry: ${subject} の公開日時を確かめられない: レジストリにその版がちょうど 1 つ無いか、取り下げ・prerelease の印があるか、日時が読めない`);
     return;
+  }
+  if (shas.length) {
+    const commit = await tagCommit(dep.name, targets[0].version);
+    const wrong = shas.find((s) => s !== commit);
+    if (wrong !== undefined) {
+      reasons.push(`diff: ${subject} (commit message の版) を差分で確かめられない: 差分の ${code(wrong)} は、release の tag ${code(targets[0].version)} の commit (${code(commit ?? "引けない")}) でない`);
+      return;
+    }
   }
   if (!(targets[0].at <= cutoff)) reasons.push(`cooldown: ${subject} は公開 (${day(targets[0].at)}) から ${cfg.days} 日経っていない`);
   for (const e of entries) {
@@ -488,13 +594,21 @@ async function evaluate(pr: Json): Promise<string[]> {
   const deps = dependencies(c?.commit?.message, reasons);
   const ecoName = typeof pr.head.ref === "string" ? pr.head.ref.split("/")[1] : undefined;
   const eco = pr.head.ref?.startsWith("dependabot/") ? ecosystems[ecoName ?? ""] : undefined;
-  let added: string[] = [];
+  let lines: Line[] = [];
   if (!eco) reasons.push(`ecosystem: ブランチ ${code(pr.head.ref)} の ecosystem は、公開日時を確かめる対象でない`);
-  else added = changedLines(eco, await repoPages(`/pulls/${n}/files`), reasons);
+  else lines = changedLines(eco, await repoPages(`/pulls/${n}/files`), reasons);
+  // 依存が読めていないとき (metadata の理由が出ている) は、行を依存に当てられない。
+  if (eco?.pins === actionPins && deps.length) {
+    const repos = new Set(deps.map((d) => repoOf(d.name)));
+    for (const t of addedOf(lines)) {
+      const u = usesOf(t);
+      if (!u || !repos.has(u.repo)) reasons.push(`diff: 差分の行 ${code(t.trim())} が、commit message のどの依存のものでもない`);
+    }
+  }
   if (!eco || reasons.length) return reasons;
 
   await checks(sha, reasons);
-  for (const dep of deps) await ages(eco, dep, added, reasons);
+  for (const dep of deps) await ages(eco, dep, lines, reasons);
   if (reasons.length) return reasons;
 
   let fresh: Json;
