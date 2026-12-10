@@ -4,7 +4,8 @@
 # 呼び出し側の起動:
 # - PR で走る CI の workflow の `workflow_run: completed`。Dependabot が起こした pull_request の run の token は読み取り専用だが、workflow_run の run は既定ブランチの workflow の定義で動き、書ける token を持つ (docs: Events that trigger workflows の workflow_run、Dependabot on GitHub Actions の制限の一覧に workflow_run は無い。2026-12-09 に github/docs の 1786ead を読んだ)。
 # - 1 日 1 回の `schedule`。新しい版の cooldown が抜けた PR は、CI が走り直さないので、これが拾い直す。
-#   起きる時刻は cron の時刻より何時間も遅れることがある (docs: Events that trigger workflows の schedule "can be delayed during periods of high loads … some queued jobs may be dropped"。ikeyan/agent-devcontainer の cron `0 4 * * 1` の run は、2026-07 から 12 月の 22 回が 04:37〜14:53 UTC に始まった)。入れた直後に run が無いのは、止まっているのでなく、まだ来ていない。
+#   - 起きる時刻は cron の時刻より何時間も遅れることがある (docs: Events that trigger workflows の schedule "can be delayed during periods of high loads … some queued jobs may be dropped"。ikeyan/agent-devcontainer の cron `0 4 * * 1` の run は、2026-07 から 12 月の 22 回が 04:37〜14:53 UTC に始まった)。
+#   - 入れた直後に run が無いのは、止まっているのでなく、まだ来ていない。
 # - 手で起こす `workflow_dispatch` (Actions の画面の Run workflow か `gh workflow run <呼び出し側のファイル名>`)。schedule を待たずに判定を回す。
 # 判定は毎回、open な Dependabot の PR の全部に対して行う (起動の種類で対象を変えない)。
 #
