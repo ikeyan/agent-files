@@ -423,7 +423,12 @@ interface Mutation {
   apply(pr: Pr, cool: number): void;
 }
 const recentOf = (cool: number) => now - cool * 24 * HOUR + 3 * HOUR;
-const target = (pr: Pr) => pr.versions.find((v) => v.version === pr.dep.version)!;
+const target = (pr: Pr) => pr.versions.find((v) => v.version === pr.dep.version);
+/** 対象の版を書き換える。missingTarget が先に当たって版が無ければ何もしない (変異は生成された順に重ねる)。 */
+const onTarget = (pr: Pr, change: (v: NonNullable<ReturnType<typeof target>>) => void) => {
+  const v = target(pr);
+  if (v) change(v);
+};
 const suffixOf = (pr: Pr) => registryOf[pr.kind] === "docker" ? "-trixie" : "";
 const mutations: Record<string, Mutation> = {
   draft: { codes: ["draft"], apply: (p) => p.draft = true },
@@ -466,12 +471,12 @@ const mutations: Record<string, Mutation> = {
   noRequired: { codes: ["required"], apply: (p) => p.workflowRuns = p.workflowRuns.map((w) => ({ ...w, name: "other" })) },
   failedRequired: { codes: ["required"], apply: (p) => p.workflowRuns.push({ name: "verify", status: "completed", conclusion: "failure" }) },
   runningRequired: { codes: ["required"], apply: (p) => p.workflowRuns.push({ name: "verify", status: "queued", conclusion: null }) },
-  tooNew: { codes: ["cooldown"], apply: (p, cool) => target(p).at = recentOf(cool) },
+  tooNew: { codes: ["cooldown"], apply: (p, cool) => onTarget(p, (v) => v.at = recentOf(cool)) },
   newerPatch: { codes: ["newer"], apply: (p, cool) => p.versions.push({ version: `1.4.10${suffixOf(p)}`, at: recentOf(cool) }) },
   newerMinor: { codes: ["newer"], apply: (p, cool) => p.versions.push({ version: `1.5.0${suffixOf(p)}`, at: recentOf(cool) + HOUR }) },
   newerPost: { codes: ["newer"], only: ["uv", "pip"], apply: (p, cool) => p.versions.push({ version: "1.4.2.post1", at: recentOf(cool) }) },
   missingTarget: { codes: ["registry"], apply: (p) => p.versions = p.versions.filter((v) => v !== target(p)) },
-  inactiveTarget: { codes: ["registry"], only: ["uv", "pip", "deno-jsr", "actions"], apply: (p) => target(p).inactive = true },
+  inactiveTarget: { codes: ["registry"], only: ["uv", "pip", "deno-jsr", "actions"], apply: (p) => onTarget(p, (v) => v.inactive = true) },
   registry404: { codes: ["registry"], apply: (p) => p.registryStatus = 404 },
   registry301: { codes: ["registry"], apply: (p) => p.registryStatus = 301 },
   ghcr: { codes: ["registry"], only: ["docker", "compose"], apply: (p) => p.files[0].patch += `\n+FROM ghcr.io/${p.dep.name}:${p.dep.version}` },
@@ -595,7 +600,7 @@ const examples: Promise<void>[] = [
     const r = await run([group, shelf(b)]);
     check(clean(r) && merged(r, 510), "2 つとも古ければ merge する", r);
     const young = basePr("uv", 511, 7);
-    target(young).at = recentOf(7);
+    onTarget(young, (v) => v.at = recentOf(7));
     const r2 = await run([{ ...group }, shelf(young)]);
     check(clean(r2) && skipped(r2, 510, "cooldown"), "2 つ目が新しければ見送る", r2);
     const r3 = await run([{ ...group }, shelf(b)], { exclude: `  ${b.dep.name}  \n\nother\n` });
