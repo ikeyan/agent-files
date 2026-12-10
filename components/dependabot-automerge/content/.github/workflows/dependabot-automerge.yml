@@ -11,6 +11,7 @@ on:
     types: [completed]
   schedule:
     - cron: "23 21 * * *"
+  workflow_dispatch:
 
 permissions: {}
 
