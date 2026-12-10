@@ -159,9 +159,13 @@ dependabot_automerge_exclude: []
 
 - 運用:
   - 結果 (merge した・見送りと理由) は、その workflow の run のサマリーに出る。PR にはコメントしない。
-  - 起きるのは、PR の CI の完了・1 日 1 回の `schedule`・手での起動 (`gh workflow run dependabot-automerge.yml`、または Actions の画面の Run workflow)。
-    - `schedule` の run は cron の時刻 (21:23 UTC) より何時間も遅れて始まることがある (GitHub が負荷で遅らせる。ikeyan のリポでは 10 時間ほど遅れる週がある)。入れた直後に schedule の run が見えなくても、待つか手で起こす。
-    - 手での起動は既定ブランチで行う (他のブランチを選ぶと、そのブランチの呼び出し側で動く)。
+  - 起きる契機:
+    - PR の CI の完了。
+    - 1 日 1 回の `schedule`。
+      - run は cron の時刻 (21:23 UTC) より何時間も遅れて始まることがある (GitHub が負荷で遅らせる。ikeyan のリポでは 10 時間ほど遅れる週がある)。
+      - 入れた直後に schedule の run が見えなくても、待つか手で起こす。
+    - 手での起動 (`gh workflow run dependabot-automerge.yml`、または Actions の画面の Run workflow)。
+      - 既定ブランチで行う (他のブランチを選ぶと、そのブランチの呼び出し側で動く)。
   - 1 つの PR だけ止めるには `no-automerge` ラベルを付ける。
   - 人が push した・GitHub の画面で base を取り込んだ PR は自動 merge しない。`@dependabot rebase` で Dependabot に作り直させると対象に戻る。
   - major の更新、公開日時を確かめられない依存 (ghcr.io のイメージ、release の無い action、docker の digest だけの更新など) は人が merge する。
