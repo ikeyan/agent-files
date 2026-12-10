@@ -303,6 +303,7 @@ function respond(w: World, method: string, host: string, path: string, q: URLSea
       const wf = w.workflows.find((x) => x.id === Number(g![1]));
       if (!wf) return notFound();
       if (wf.dispatch === 200) return json({ workflow_run_id: 9000 + wf.id, run_url: `https://api.github.com/repos/${REPO}/actions/runs/${9000 + wf.id}`, html_url: `https://github.com/${REPO}/actions/runs/${9000 + wf.id}` });
+      if (wf.dispatch === 204) return new Response(null, { status: 204 });
       if (wf.dispatch === 422) return json({ message: "Workflow does not have 'workflow_dispatch' trigger", status: "422" }, 422);
       return json({ message: "x" }, wf.dispatch);
     }
@@ -700,6 +701,10 @@ const examples: Promise<void>[] = [
     check(r.summary.includes("- `verify` を `main` で: CI が始まっていない: GitHub が起動を拒んだ (`Workflow does not have 'workflow_dispatch' trigger`)"), "422 は GitHub の理由とともに書く", r);
     check(r.summary.includes("- `e2e` を `main` で: CI が始まっていない: その名前の active な workflow が無い"), "active でない workflow は起こさずに書く", r);
     check(dispatched(r.world).join(" ") === "1@main", "active な workflow だけに起動を送る", r);
+  }),
+  example("CI の起動の 204 (run の詳細の無い成功) は起こした扱い", async (check) => {
+    const r = await run([basePr("npm", 640, 7)], { workflows: [{ id: 1, name: "verify", state: "active", dispatch: 204 }] });
+    check(clean(r) && r.summary.includes("- `verify` を `main` で: 起こした (run の URL は返らなかった)"), "起こしたと書く", r);
   }),
   example("CI の起動の失敗は exit 1 で、残りの起動は続ける", async (check) => {
     const pr = basePr("npm", 630, 7);

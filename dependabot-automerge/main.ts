@@ -84,7 +84,7 @@
  *     - AUTOMERGE_EXCLUDE: 自動 merge しない依存の名前 (commit message の dependency-name と完全一致)。1 行 1 件。0 件でよい。
  *   - DEPENDABOT_AUTOMERGE_TEST_ORIGIN (test 用。製品では設定しない): 設定すると、`https://<host>/<path>` の代わりに `<この値>/<host>/<path>` へ問い合わせる (scripts/test-dependabot-automerge.ts の偽のサーバー)。
  *   - 相手は github.com の API (GitHub Enterprise Server は対象外)。API の版は 2022-11-28。
- *   - HTTP の応答: 200 だけを成功とする。redirect は追わない (token を別のホストへ運ばない)。レジストリと他のリポの releases の 404・3xx は「確かめられない」(見送り)。それ以外は失敗。再試行しない (次の起動が拾う)。
+ *   - HTTP の応答: 200 だけを成功とする (workflow_dispatch の起動は 200 と 204)。redirect は追わない (token を別のホストへ運ばない)。レジストリと他のリポの releases の 404・3xx は「確かめられない」(見送り)。workflow_dispatch の起動の 422 は「CI が始まっていない」。それ以外は失敗。再試行しない (次の起動が拾う)。
  *   - 一覧は 100 件ずつ 30 ページまで。超えれば失敗 (Docker Hub の tag は見送り)。
  *   - mergeable が null (GitHub が計算中) なら 2 秒おきに 5 回まで読み直し、null のままなら見送る。
  *   - 時刻は起動時の `Date.now()` の 1 回。
@@ -652,13 +652,11 @@ async function evaluate(pr: Json): Promise<string[]> {
   optOut(fresh, reasons);
   if (reasons.length) return reasons;
   if (fresh.mergeable !== true) return [fresh.mergeable === false ? "conflict: base と衝突している" : "conflict: mergeable が決まらない (GitHub が計算中)"];
-  const into = fresh.base?.ref;
-  if (typeof into !== "string" || !into) throw new HttpError("PR の base.ref が読めない (merge の後の CI を起こすブランチが決まらない)");
 
   const path = `/repos/${cfg.repo}/pulls/${n}/merge`;
   const { status, json } = await request("github", path, "PUT", { merge_method: "squash", sha });
   if (status === 200 && (json as Json)?.merged === true) {
-    landed.add(into);
+    landed.add(fresh.base?.ref);
     return [];
   }
   // 405: merge できない状態。409: head が渡した sha と違う。422: 検証の失敗。
