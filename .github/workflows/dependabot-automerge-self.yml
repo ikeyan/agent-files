@@ -21,7 +21,7 @@ jobs:
       pull-requests: read
       checks: read
       statuses: read
-      actions: read
+      actions: write
     uses: ./.github/workflows/dependabot-automerge.yml
     with:
       cooldown-days: 7

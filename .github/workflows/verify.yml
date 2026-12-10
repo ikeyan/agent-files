@@ -4,6 +4,8 @@ on:
   pull_request:
   push:
     branches: [main]
+  # dependabot-automerge-self が GITHUB_TOKEN で merge した後に起こす (その push はこの workflow を起こさない)。
+  workflow_dispatch:
 
 permissions:
   contents: read

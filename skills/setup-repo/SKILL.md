@@ -139,7 +139,11 @@ return context
 - 入れてよいリポ:
   - PR で CI が走る。走らないリポには入れない (入れても全部の PR が見送りになる)。
     - 必須にする workflow は、Dependabot の PR で job が 1 つ以上走るもの。job が全部 skip された run は結果が skipped で、成功に数えない。
-  - merge の後に既定ブランチで走らせたい workflow (デプロイなど) が無い。`GITHUB_TOKEN` の merge は既定ブランチの workflow を起こさない。
+  - 必須にする workflow が `workflow_dispatch:` の起動を持つ。
+    - `GITHUB_TOKEN` の merge は既定ブランチの workflow を起こさないので、merge の後に再利用ワークフローが必須の workflow を workflow_dispatch で起こし直す。
+    - 持たなければ、merge の後の既定ブランチで CI が走らない。merge は止めず、run のサマリーに「CI が始まっていない」と出る。
+    - 起こし直した run の event は `workflow_dispatch`。push のときだけ動かす job・step (`if: github.event_name == 'push'`) は、workflow_dispatch でも動く条件にする (`github.event_name != 'pull_request'` など)。
+  - 必須の workflow の他に、merge の後に既定ブランチで走らせたい workflow (デプロイなど) が無い。それは起こし直さない。
   - リポの Actions の設定が、ikeyan/agent-files の再利用ワークフローと、それが使う `actions/checkout`・`denoland/setup-deno` を許している。
 - 導入 (起動は 2 回に分ける):
   1. `.agent-sync/archetype/archetype.yaml` の sha を、この部品のある commit (`9986f16` 以降) へ上げて `.agent-sync/sync.sh` を起動する。部品の行はまだ足さない。
@@ -149,7 +153,7 @@ return context
   2. `.agent-sync/archetype/archetype.lua` に `context:merge(catalog.render("agent-files/dependabot-automerge", context))` を足し、`.agent-sync/answers.yaml` に次を書いて、もう一度 `.agent-sync/sync.sh` を起動する。呼び出し側は既定ブランチに入ってから動く (`workflow_run` と `schedule` は既定ブランチの定義で起きる)。
 
 ```yaml
-# PR で走る CI の workflow の名前 (workflow の name:)。1 件以上。その完了で起動し、全部が head の commit で成功していることを merge の条件にする。
+# PR で走る CI の workflow の名前 (workflow の name:)。1 件以上。その完了で起動し、全部が head の commit で成功していることを merge の条件にする。merge の後に、これを workflow_dispatch で起こし直す。
 dependabot_automerge_ci_workflows: [verify]
 # 対象の版と、同じ major の新しい版が、公開からこの日数経っていること。dependabot.yml の cooldown より長くてよい (日数が経つまで、毎日の起動が見送る)。
 dependabot_automerge_cooldown_days: 7
@@ -158,7 +162,8 @@ dependabot_automerge_exclude: []
 ```
 
 - 運用:
-  - 結果 (merge した・見送りと理由) は、その workflow の run のサマリーに出る。PR にはコメントしない。
+  - 結果 (merge した・見送りと理由、merge の後に起こした CI) は、その workflow の run のサマリーに出る。PR にはコメントしない。
+  - 1 回の run で複数の PR を merge しても、CI を起こすのは全部の判定の後の 1 回で、走るのはその時点の merge 先のブランチの先端。途中の merge の commit は CI を通らず、後の PR は前の merge の CI を待たない。
   - 起きる契機:
     - PR の CI の完了。
     - 1 日 1 回の `schedule`。
