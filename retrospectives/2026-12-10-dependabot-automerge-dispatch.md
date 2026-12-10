@@ -4,12 +4,21 @@
 
 ## 状況
 
-- 6 つのリポ (agent-files、codex-cc-bridge、google-takeout-reader、mcp-sluice、agent-devcontainer、music-analyzer) の main に、cron `23 21 * * *` の呼び出し側が 2026-12-09 08:10 UTC ごろから在る。`gh workflow list` では active。
+- 次の 6 つのリポの main に、cron `23 21 * * *` の呼び出し側が 2026-12-09 08:10 UTC ごろから在る。`gh workflow list` では active。
+  - agent-files
+  - codex-cc-bridge
+  - google-takeout-reader
+  - mcp-sluice
+  - agent-devcontainer
+  - music-analyzer
 - 2026-12-10 00:30 UTC の時点で、どのリポにも schedule の run が無かった。この PR はその原因を調べ、手で起こす入口を足した。
 
 ## 分かったこと
 
-- 設定の誤りは見つからなかった。6 つとも default branch は main、ワークフローは active、fork でも archive でもない。
+- 設定の誤りは見つからなかった。6 つとも次のとおり。
+  - default branch は main。
+  - ワークフローは active。
+  - fork でも archive でもない。
 - GitHub は schedule の run を遅らせる。docs (github/docs の `data/reusables/actions/schedule-delay.md`、commit ae46c6d) は、負荷が高い時間帯に遅れ、十分に高ければ落とすこともあると書く。遅れの大きさは書いていない。
 - この account での遅れの大きさは、ikeyan/agent-devcontainer の `version-policy-watch` (cron `0 4 * * 1`。2026-07-31 から同じ) の schedule の run 22 件で測った。
   - 開始は 04:37〜14:53 UTC。遅れは 0.6〜10.9 時間。
@@ -34,10 +43,16 @@
 ## しなかったこと
 
 - `.github/workflows/dependabot-automerge-probe.yml` は消していない。main の木には既に無い (#46 の中で消した)。`gh workflow list --all` に active で残るのは、その run が残っているから。run は canon と 2026-12-09 の振り返りが証拠として指しているので、消していない。
-- cron の時刻は変えていない。遅れは時刻を選んでも無くならず (月曜 04:00 UTC でも 10 時間遅れている)、CI の完了で動く `workflow_run` が主の入口で、schedule は cooldown の明けを拾うだけ。1 日 1 回が数時間ずれても merge が数時間遅れるだけで済む。
+- cron の時刻は変えていない。
+  - 遅れは時刻を選んでも無くならない (月曜 04:00 UTC でも 10 時間遅れている)。
+  - 主の入口は CI の完了で動く `workflow_run` で、schedule は cooldown の明けを拾うだけ。
+  - 1 日 1 回が数時間ずれても、merge が数時間遅れるだけで済む。
 
 ## 残っていること
 
 - 6 つのリポで最初の schedule の run が実際に出たかを見る。`gh api "repos/ikeyan/<リポ>/actions/runs?event=schedule&per_page=5"`。2026-12-10 の 15 UTC を過ぎても無ければ、遅れではない別の原因を疑う。
 - 5 つのリポの固定 sha をこの PR の merge 後の commit へ上げる。呼び出し側のファイルに `workflow_dispatch` が入るので、sync の差分は sha だけにならない。
-- canon へ足す候補: schedule の遅れの実測、消したワークフローの記録が run の在る間は一覧に active で残ること、default branch に在るワークフローは `--ref` で渡した branch の定義で `workflow_dispatch` を受けること。
+- canon へ足す候補:
+  - schedule の遅れの実測。
+  - 消したワークフローの記録が、run の在る間は一覧に active で残ること。
+  - default branch に在るワークフローは、`--ref` で渡した branch の定義で `workflow_dispatch` を受けること。
