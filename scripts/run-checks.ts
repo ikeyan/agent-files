@@ -203,7 +203,7 @@ async function shellcheck(): Promise<Run> {
     if (!(e instanceof Deno.errors.NotFound)) throw e;
   }
   if (actual !== shellcheckVersion) {
-    const msg = `shellcheck の版が ${actual || "不明 (shellcheck が無い)"} で、${shellcheckVersion} でない。macOS: brew install shellcheck (Homebrew の版が ${shellcheckVersion} でなければ https://github.com/koalaman/shellcheck/releases/tag/v${shellcheckVersion} の成果物を PATH に置く)。Linux: .github/workflows/verify.yml の shellcheck の手順と同じに入れる\n`;
+    const msg = `shellcheck の版が ${actual || "不明 (shellcheck が無い)"} で、${shellcheckVersion} でない。macOS: brew install shellcheck (Homebrew の版が ${shellcheckVersion} でなければ https://github.com/koalaman/shellcheck/releases/tag/v${shellcheckVersion} の成果物を PATH に置く)。Linux (x86_64): sudo ./.setup-sandbox.sh\n`;
     return { code: 1, out: new Uint8Array(), err: enc.encode(msg) };
   }
   return checkFiles("shellcheck", [], ["*.sh", "hooks/pre-push"]);

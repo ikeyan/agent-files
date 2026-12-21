@@ -64,7 +64,7 @@
   - 通った段: 標準出力を stdout へ、標準エラーを stderr へ。
   - 落ちた段: 両方を stderr へ。落ちた段は全部示す。
   - SIGHUP・SIGINT・SIGTERM では、段が起こした子孫 (pr.sh など) も止める。最初の 1 回で段に SIGTERM を送り、段の先頭が終わって出力が閉じるまで (上限 2 秒) 待ってから、残るものを SIGKILL で止めて終わる。2 回目以降は何もしない。
-- 必要なもの:
+- 必要なもの (Linux x86_64 では `sudo ./.setup-sandbox.sh` が揃える。クラウドの作業環境のセットアップと CI もこれを呼ぶ):
   - 共通のツール: `shellcheck` (0.11.0 だけ。違えば `./verify.sh` が落ちる)、`deno`、`curl` (7.84 以降)、`jq` (1.6 以降)、`archetect` (3.6.1)。
   - macOS: `sandbox-exec`、`otool`。
   - Linux: `bwrap`、`ldd` (非特権の user namespace が要る)。
