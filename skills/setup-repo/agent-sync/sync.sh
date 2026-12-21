@@ -12,7 +12,7 @@
 # 読む環境: PATH (git・archetect・realpath・awk・find と、macOS では sandbox-exec と otool、Linux では bwrap と ldd)・TMPDIR・GIT_CONFIG_*。取り出し用の作業リポジトリは `git init --object-format=sha1 --template=` で作るので、GIT_DEFAULT_HASH・init.defaultObjectFormat・GIT_TEMPLATE_DIR・init.templateDir は結果に効かない (上流の固定は 40 桁の SHA-1。canon: facts/git/local-env-vars-and-hook-env)。
 #   sandbox-exec (macOS) か bwrap (Linux) が PATH に無ければ、手順 2 の最初に固定の文言 `agent-sync: 描画を起動できない` で落ちる (起動前に `command -v` で確かめる。描画の終了状態 127 では、sandbox 内の archetect の終了と区別できない)。
 #   awk は POSIX の awk で、正規表現の区間 `{n}` に頼らない (mawk 1.3.4-20200724 より前は既定で区間が無い。canon: facts/shell/awk-interval-expressions)。
-#   archetect は `archetect --version` が `archetect 3.6.1` (canon: facts/archetect と CI の verify.yml が固定する版) のものだけ。違えば落ちる。
+#   archetect は `archetect --version` が `archetect 3.6.1` (canon: facts/archetect と agent-files の .setup-sandbox.sh が固定する版) のものだけ。違えば落ちる。
 #   TMPDIR は書き込める既存のディレクトリの絶対パス (未設定は /tmp。相対パスだと作業ディレクトリが cwd のリポの中にできるので、最初に落ちる)。その下に作る作業ディレクトリの解決済みのパスは、A-Z a-z 0-9 . _ / - だけ (archetect の設定の YAML と render.sb に引用せずに書くため)。違えば落ちる。
 #   git は GIT_CONFIG_*・GIT_CONFIG_PARAMETERS・GIT_CONFIG_GLOBAL・GIT_CONFIG_SYSTEM と設定 (url.<base>.insteadOf など) を読む。ただし core.autocrlf・core.eol・属性 (.gitattributes・info/attributes・core.attributesFile) は読まない: 手順 1 は上流の中身を blob のバイトのまま作り、生成物の id は --no-filters で取る (checkout はそれらで中身を変える。canon: facts/git/checkout-filters-vs-raw-blob)。
 #   リポジトリの場所を決める GIT_* は読まない: `git rev-parse --local-env-vars` が挙げる変数のうち GIT_CONFIG・GIT_CONFIG_PARAMETERS・GIT_CONFIG_COUNT 以外が 1 つでも設定されていれば、起動の最初に落ちる (git の hook や `git rebase --exec` から起動すると、`git -C` は GIT_DIR などに勝てず、手順 1 の init・fetch・checkout が利用者のリポジトリに当たる。canon: facts/git/local-env-vars-and-hook-env)。

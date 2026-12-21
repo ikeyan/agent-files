@@ -13,14 +13,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
-        with:
-          deno-version: v2.x
       # agent-sync の描画の検査 (scripts/test-agent-sync.ts) は bwrap を使う。
       # ubuntu 24.04 は AppArmor で非特権の user namespace を制限し、bwrap が namespace を作れないので、使い捨ての runner で制限を外す。
       # 外せる条件: ubuntu-latest が、この sysctl の行を消しても scripts/test-agent-sync.ts の bwrap で通るようになったとき (runner の AppArmor の設定が変わるか、bwrap の profile が入る)。
       - run: |
           sudo ./.setup-sandbox.sh
+          # 2 回目は入っている版を取り直さない。届かない proxy を向けて、取りに行けば落ちるようにする。
+          sudo env https_proxy=http://127.0.0.1:9 ./.setup-sandbox.sh
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       # .git/hooks は checkout に入らない。verify.sh が写すのと同じ写しを置いてから、直さないモードで検査する。
       - run: hooks=$(git rev-parse --path-format=absolute --git-common-dir)/hooks && mkdir -p "$hooks" && install -m 755 hooks/pre-push "$hooks/pre-push"
