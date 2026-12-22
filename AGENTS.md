@@ -69,6 +69,7 @@
   - macOS: `sandbox-exec`、`otool`。
   - Linux: `bwrap`、`ldd` (非特権の user namespace が要る)。
   - ネットワーク: `www.schemastore.org` への到達。
+- dpkg・apt-get のある Linux の x86_64 と aarch64 では、`sudo ./.setup-sandbox.sh` が `shellcheck`・`deno`・`jq`・`archetect` (x86_64 だけ)・`bwrap` を入れる。curl の版、非特権の user namespace、ネットワークは扱わない。
 
 ## このリポのスクリプトの言語
 
@@ -82,7 +83,7 @@
     - test の言語が 1 つになり、言語の境界が減る。
 - 次は対象外で、shell のまま:
   - 他のリポへ配るスクリプト (`skills/` の下と `hooks/pre-push`): agent-sync の `sync.sh`、pr-workflow の `pr.sh`・`cleanup-branch.sh`・`codex-limits.sh`、review-perspectives の `target-diff.sh` など。
-  - deno が入る前に動く環境の準備: `setup-cc-web.sh`・`setup-codex-cloud.sh`。
+  - deno が入る前に動く環境の準備: `setup-cc-web.sh`・`setup-codex-cloud.sh`・`.setup-sandbox.sh`。
   - `verify.sh` の入口と状態を揃える段: `.claude/skills` の symlink を作るのに、deno はパスを付けない read・write の許可を要る。
 
 ## コメントの書き方
