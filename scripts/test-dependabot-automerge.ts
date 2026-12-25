@@ -8,8 +8,10 @@
  * - 性質 (fast-check): 条件を全部満たす PR (ecosystem ごとの土台) に、「見送りになる変異」を 0〜3 個と「結果を変えない変異」を重ねる。
  *   - 見送りになる変異が 0 個なら、merge した行が出て、`PUT pulls/<n>/merge` が `{merge_method: "squash", sha: <head>}` でちょうど 1 回届き、exit 0。
  *   - 1 個以上なら、見送りの行が出て、理由の分類 (行頭の `<分類>:`) は 1 つ以上で、全部が重ねた変異の分類のどれか。PUT は、merge の直前まで通る変異 (GitHub が merge を拒む) だけのとき 1 回、他は 0 回。exit 0。
- *   - どの場合も、GET と上の PUT の他の要求が無く、Authorization は api.github.com にだけ付き、Dependabot のものでない PR の行は出ない。
+ *   - merge したときだけ、必須の workflow (verify) を `POST actions/workflows/<id>/dispatches` で `{ref: "main", return_run_details: true}` でちょうど 1 回起こす。merge しなければ起こさない。
+ *   - どの場合も、GET と上の PUT・POST の他の要求が無く、Authorization は api.github.com にだけ付き、Dependabot のものでない PR の行は出ない。
  * - 例: 性質の生成器に入れていない形 (下の examples)。レジストリや GitHub の 500 は「失敗」の行と exit 1 になり、他の PR は続ける。環境変数の誤りは exit 2。
+ *   merge の後の CI: 複数の merge でも base のブランチと名前ごとに 1 回起こす。422 と active な workflow が無いことは「CI が始まっていない」で exit 0、他の失敗は exit 1 で残りの起動を続ける。
  * 時刻は実時刻で、公開日時は「cooldown の境から 2 時間以上離れた」値だけを作る (境ちょうどは検査しない)。
  * mergeable が null の間の 2 秒の待ちは実際に待つ (待つ例は 2 つ)。
  *
@@ -97,6 +99,8 @@ interface Pr {
   kind: Kind;
   number: number;
   ref: string;
+  /** base のブランチ。 */
+  base: string;
   sha: string;
   draft: boolean;
   labels: string[];
@@ -131,8 +135,18 @@ interface Req {
   auth: string | null;
   body: string;
 }
+/** `GET actions/workflows` の 1 件。dispatch は `POST …/dispatches` の status。 */
+interface Workflow {
+  id: number;
+  name: string;
+  state: string;
+  dispatch: number;
+}
 interface World {
   prs: Pr[];
+  workflows: Workflow[];
+  /** `GET actions/workflows` の status (200 なら workflows)。 */
+  workflowsStatus: number;
   log: Req[];
   /** `GET pulls/<n>` を受けた回数。 */
   polls: Map<number, number>;
@@ -198,6 +212,7 @@ function basePr(kind: Kind, number: number, cool: number): Pr {
     kind,
     number,
     ref: `dependabot/${eco}/${name.replace("@", "")}-${version}`,
+    base: "main",
     sha,
     draft: false,
     labels: ["dependencies"],
@@ -253,7 +268,7 @@ function respond(w: World, method: string, host: string, path: string, q: URLSea
     const pr = (n: string) => w.prs.find((p) => p.number === Number(n));
     const bySha = (sha: string) => w.prs.find((p) => p.sha === sha);
     if (path === `/repos/${REPO}/pulls` && method === "GET" && q.get("state") === "open") {
-      return json(page(w.prs, q).map((p) => ({ number: p.number, draft: p.draft, labels: p.labels.map((name) => ({ name })), user: { login: p.login, type: p.userType }, head: { sha: p.sha, ref: p.ref, repo: { full_name: p.headRepo } } })));
+      return json(page(w.prs, q).map((p) => ({ number: p.number, draft: p.draft, labels: p.labels.map((name) => ({ name })), user: { login: p.login, type: p.userType }, head: { sha: p.sha, ref: p.ref, repo: { full_name: p.headRepo } }, base: { ref: p.base } })));
     }
     if ((g = m(/^\/repos\/o\/r\/pulls\/(\d+)\/commits$/)) && method === "GET") {
       return json(page(pr(g[1])!.commits, q).map((c) => ({ sha: c.sha, author: { login: c.author }, committer: { login: c.committer }, commit: { message: c.message, verification: { verified: c.verified } } })));
@@ -262,7 +277,7 @@ function respond(w: World, method: string, host: string, path: string, q: URLSea
     if ((g = m(/^\/repos\/o\/r\/pulls\/(\d+)$/)) && method === "GET") {
       const p = pr(g[1])!, i = w.polls.get(p.number) ?? 0;
       w.polls.set(p.number, i + 1);
-      return json({ number: p.number, state: p.fresh?.state ?? "open", draft: p.fresh?.draft ?? p.draft, labels: (p.fresh?.labels ?? p.labels).map((name) => ({ name })), head: { sha: p.fresh?.sha ?? p.sha }, mergeable: p.mergeable[Math.min(i, p.mergeable.length - 1)] });
+      return json({ number: p.number, state: p.fresh?.state ?? "open", draft: p.fresh?.draft ?? p.draft, labels: (p.fresh?.labels ?? p.labels).map((name) => ({ name })), head: { sha: p.fresh?.sha ?? p.sha }, base: { ref: p.base }, mergeable: p.mergeable[Math.min(i, p.mergeable.length - 1)] });
     }
     if ((g = m(/^\/repos\/o\/r\/pulls\/(\d+)\/merge$/)) && method === "PUT") {
       const p = pr(g[1])!;
@@ -279,6 +294,18 @@ function respond(w: World, method: string, host: string, path: string, q: URLSea
     if (path === `/repos/${REPO}/actions/runs` && method === "GET") {
       const all = bySha(q.get("head_sha") ?? "")!.workflowRuns;
       return json({ total_count: all.length, workflow_runs: page(all, q) });
+    }
+    if (path === `/repos/${REPO}/actions/workflows` && method === "GET") {
+      if (w.workflowsStatus !== 200) return json({ message: "x" }, w.workflowsStatus);
+      return json({ total_count: w.workflows.length, workflows: page(w.workflows.map(({ id, name, state }) => ({ id, name, state, path: `.github/workflows/w${id}.yml` })), q) });
+    }
+    if ((g = m(/^\/repos\/o\/r\/actions\/workflows\/(\d+)\/dispatches$/)) && method === "POST") {
+      const wf = w.workflows.find((x) => x.id === Number(g![1]));
+      if (!wf) return notFound();
+      if (wf.dispatch === 200) return json({ workflow_run_id: 9000 + wf.id, run_url: `https://api.github.com/repos/${REPO}/actions/runs/${9000 + wf.id}`, html_url: `https://github.com/${REPO}/actions/runs/${9000 + wf.id}` });
+      if (wf.dispatch === 204) return new Response(null, { status: 204 });
+      if (wf.dispatch === 422) return json({ message: "Workflow does not have 'workflow_dispatch' trigger", status: "422" }, 422);
+      return json({ message: "x" }, wf.dispatch);
     }
     if ((g = m(/^\/repos\/([^/]+\/[^/]+)\/releases$/)) && method === "GET") return served(forRegistry("actions", g[1]), (p) => page(registryBody(p) as unknown[], q));
     if ((g = m(/^\/repos\/([^/]+\/[^/]+)\/commits\/tags\/v([^/]+)$/)) && method === "GET") {
@@ -333,7 +360,16 @@ let active = 0;
 const waiters: (() => void)[] = [];
 const passEnv = Object.fromEntries(["PATH", "HOME", "DENO_DIR"].flatMap((k) => Deno.env.has(k) ? [[k, Deno.env.get(k)!]] : []));
 
-async function run(prs: Pr[], opts: { cool?: number; required?: string; exclude?: string; env?: Record<string, string | undefined> } = {}): Promise<Result> {
+interface Opts {
+  cool?: number;
+  required?: string;
+  exclude?: string;
+  env?: Record<string, string | undefined>;
+  /** 既定は active な verify の 1 件 (id 1、起動は 200)。 */
+  workflows?: Workflow[];
+  workflowsStatus?: number;
+}
+async function run(prs: Pr[], opts: Opts = {}): Promise<Result> {
   while (active >= limit) await new Promise<void>((r) => waiters.push(r));
   active++;
   try {
@@ -344,10 +380,10 @@ async function run(prs: Pr[], opts: { cool?: number; required?: string; exclude?
   }
 }
 
-async function spawn(prs: Pr[], opts: { cool?: number; required?: string; exclude?: string; env?: Record<string, string | undefined> }): Promise<Result> {
+async function spawn(prs: Pr[], opts: Opts): Promise<Result> {
   if (interrupted) throw new Error("中断した");
   const id = `w${nextId++}`;
-  const world: World = { prs, log: [], polls: new Map() };
+  const world: World = { prs, workflows: opts.workflows ?? [{ id: 1, name: "verify", state: "active", dispatch: 200 }], workflowsStatus: opts.workflowsStatus ?? 200, log: [], polls: new Map() };
   worlds.set(id, world);
   const summaryPath = `${tmp}/${id}.md`;
   const env: Record<string, string | undefined> = {
@@ -400,11 +436,16 @@ function outcome(summary: string, number: number): { line: string; codes: string
   return { line: ls[i], codes };
 }
 const puts = (w: World) => w.log.filter((r) => r.method === "PUT");
+const dispatches = (w: World) => w.log.filter((r) => r.method === "POST");
+/** 起動の要求の、workflow の id とブランチ。 */
+const dispatched = (w: World) => dispatches(w).map((r) => `${r.path.split("/")[6]}@${JSON.parse(r.body).ref}`).sort();
 
 /** どの検査でも成り立つこと。破れていれば理由。 */
 function invariants(r: Result): string | undefined {
   for (const q of r.world.log) {
-    if (q.method !== "GET" && !(q.method === "PUT" && /^\/repos\/o\/r\/pulls\/\d+\/merge$/.test(q.path) && q.host === "api.github.com")) return `GET と merge の PUT の他の要求: ${q.method} ${q.host}${q.path}`;
+    const allowed = q.method === "GET" || q.host === "api.github.com" && (q.method === "PUT" && /^\/repos\/o\/r\/pulls\/\d+\/merge$/.test(q.path) || q.method === "POST" && /^\/repos\/o\/r\/actions\/workflows\/\d+\/dispatches$/.test(q.path));
+    if (!allowed) return `GET と merge の PUT と起動の POST の他の要求: ${q.method} ${q.host}${q.path}`;
+    if (q.method === "POST" && JSON.parse(q.body).return_run_details !== true) return `起動の本文に return_run_details が無い: ${q.body}`;
     const want = q.host === "api.github.com" ? `Bearer ${TOKEN}` : null;
     if (q.auth !== want) return `Authorization が ${q.host} に ${q.auth}`;
   }
@@ -539,8 +580,12 @@ async function property(c: { kind: Kind; number: number; cool: number; muts: str
   if (!applied.length) {
     if (!got.line.endsWith(": merge した") || got.codes.length) fail("条件を全部満たすのに merge していない");
     if (sent.length !== 1 || sent[0].path !== `/repos/o/r/pulls/${pr.number}/merge` || sent[0].body !== JSON.stringify({ merge_method: "squash", sha: pr.sha })) fail("merge の PUT がちょうど 1 回でないか、本文が違う");
+    const posts = dispatches(r.world);
+    if (posts.length !== 1 || posts[0].path !== "/repos/o/r/actions/workflows/1/dispatches" || posts[0].body !== JSON.stringify({ ref: "main", return_run_details: true })) fail("merge の後の CI の起動がちょうど 1 回でないか、本文が違う");
+    if (!r.summary.includes("- `verify` を `main` で: 起こした (https://github.com/o/r/actions/runs/9001)")) fail("起こした run がサマリーに無い");
     return;
   }
+  if (dispatches(r.world).length || !r.summary.includes("merge した PR が無いので、CI は起こさない。")) fail("merge していないのに CI を起こしたか、起こさないことがサマリーに無い");
   if (!got.line.endsWith(": 見送り")) fail("見送りになる変異があるのに、見送りでない");
   const allowed = new Set(applied.flatMap((m) => m.codes));
   if (!got.codes.length || !got.codes.every((code) => allowed.has(code))) fail(`理由の分類 [${got.codes}] が、変異の分類 [${[...allowed]}] の 1 つ以上でない`);
@@ -632,6 +677,44 @@ const examples: Promise<void>[] = [
     check(outcome(r.summary, 540)?.line.includes(": 失敗: ") === true, "レジストリの 500 は失敗", r);
     check(merged(r, 541), "次の PR は merge する", r);
     check(outcome(r.summary, 542)?.line.includes(": 失敗: ") === true, "merge の 403 (権限が無い) は失敗", r);
+  }),
+  example("merge の後の CI は、base のブランチと必須の名前ごとに、その名前の active な workflow を全部 1 回ずつ起こす", async (check) => {
+    const prs = [basePr("npm", 610, 7), basePr("uv", 611, 7), basePr("actions", 612, 7)];
+    prs[2].base = "release";
+    for (const p of prs) p.workflowRuns.push({ name: "e2e tests", status: "completed", conclusion: "success" });
+    const workflows: Workflow[] = [
+      { id: 1, name: "verify", state: "active", dispatch: 200 },
+      { id: 2, name: "e2e tests", state: "active", dispatch: 200 },
+      { id: 3, name: "e2e tests", state: "active", dispatch: 200 },
+      { id: 4, name: "e2e tests", state: "disabled_manually", dispatch: 200 },
+      { id: 5, name: "docs", state: "active", dispatch: 200 },
+    ];
+    const r = await run(prs, { required: "verify\ne2e tests\n", workflows });
+    check(clean(r) && prs.every((p) => merged(r, p.number)), "3 つとも merge する", r);
+    check(dispatched(r.world).join(" ") === "1@main 1@release 2@main 2@release 3@main 3@release", `起こしたもの: ${dispatched(r.world)}`, r);
+  }),
+  example("起動を拒まれた・active な workflow が無いときは、CI が始まっていないと書いて exit 0", async (check) => {
+    const pr = basePr("npm", 620, 7);
+    pr.workflowRuns.push({ name: "e2e", status: "completed", conclusion: "success" });
+    const r = await run([pr], { required: "verify\ne2e\n", workflows: [{ id: 1, name: "verify", state: "active", dispatch: 422 }, { id: 2, name: "e2e", state: "disabled_inactivity", dispatch: 200 }] });
+    check(clean(r) && merged(r, 620), "merge する", r);
+    check(r.summary.includes("- `verify` を `main` で: CI が始まっていない: GitHub が起動を拒んだ (`Workflow does not have 'workflow_dispatch' trigger`)"), "422 は GitHub の理由とともに書く", r);
+    check(r.summary.includes("- `e2e` を `main` で: CI が始まっていない: その名前の active な workflow が無い"), "active でない workflow は起こさずに書く", r);
+    check(dispatched(r.world).join(" ") === "1@main", "active な workflow だけに起動を送る", r);
+  }),
+  example("CI の起動の 204 (run の詳細の無い成功) は起こした扱い", async (check) => {
+    const r = await run([basePr("npm", 640, 7)], { workflows: [{ id: 1, name: "verify", state: "active", dispatch: 204 }] });
+    check(clean(r) && r.summary.includes("- `verify` を `main` で: 起こした (run の URL は返らなかった)"), "起こしたと書く", r);
+  }),
+  example("CI の起動の失敗は exit 1 で、残りの起動は続ける", async (check) => {
+    const pr = basePr("npm", 630, 7);
+    pr.workflowRuns.push({ name: "e2e", status: "completed", conclusion: "success" });
+    const r = await run([pr], { required: "verify\ne2e\n", workflows: [{ id: 1, name: "verify", state: "active", dispatch: 403 }, { id: 2, name: "e2e", state: "active", dispatch: 200 }] });
+    check(r.code === 1 && invariants(r) === undefined && merged(r, 630), "merge した上で exit 1", r);
+    check(r.summary.includes("- `verify` を `main` で: 失敗: "), "403 は失敗", r);
+    check(dispatched(r.world).join(" ") === "1@main 2@main", "次の workflow も起こす", r);
+    const r2 = await run([basePr("npm", 631, 7)], { workflowsStatus: 500 });
+    check(r2.code === 1 && invariants(r2) === undefined && merged(r2, 631) && r2.summary.includes("- 失敗: workflow の一覧が取れない: ") && !dispatches(r2.world).length, "workflow の一覧の 500 は失敗", r2);
   }),
   example("対象の版が prerelease・読めない形なら見送る", async (check) => {
     for (const [n, version] of [[550, "1.4.2-rc.1"], [551, "latest"], [552, "1.4.2+build"]] as const) {

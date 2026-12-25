@@ -18,6 +18,18 @@
  * merge の直前に PR を読み直し、閉じた・head が変わった・draft になった・`no-automerge` ラベルが付いた・mergeable が true でない、のどれかなら見送る。
  * merge は `PUT pulls/{n}/merge` に判定した head の sha を付ける。判定の後に head が変われば GitHub が拒む。
  *
+ * merge の後の CI: GITHUB_TOKEN で merge した push は、push で起きる workflow を起こさない。例外は workflow_dispatch と repository_dispatch (docs: GITHUB_TOKEN の "events triggered by the GITHUB_TOKEN will not create a new workflow run")。
+ *   - 1 つでも merge したら、全部の PR を判定し終えた後に、AUTOMERGE_REQUIRED_WORKFLOWS の各名前の workflow を workflow_dispatch で起こす。merge した PR の base のブランチ (merge の直前に読み直した値) ごとに 1 回。
+ *     - 起こすのは、`GET actions/workflows` の中でその名前を持ち state が active のもの。同じ名前が複数あれば全部。
+ *     - `POST actions/workflows/{id}/dispatches` に ref (ブランチ) と return_run_details を渡す。
+ *   - CI が走るのは起こした時点のブランチの先端だけで、同じ run の途中の merge の commit は CI を通らない。
+ *   - 次のときは、サマリーに「CI が始まっていない」と理由を書き、終了コードは変えない (merge は済んでいる)。
+ *     - GitHub が起動を拒んだ (422)。workflow に workflow_dispatch の起動が無い、ブランチが無い、などのとき。
+ *     - その名前の active な workflow が無い。
+ *   - 同じ run の後の PR は、前の merge の後の CI を待たずに merge する。
+ *     - 各 PR の CI は、その PR の head で通ったもの。merge を重ねた組み合わせは、最後に起こす CI が初めて確かめ、落ちても merge は戻さない。
+ *     - 待たない理由: 待てば 1 回の run が PR の数だけ CI の時間を待ち、workflow の timeout (15 分) に収まらないことがある。
+ *
  * ecosystem (head のブランチ名 `dependabot/<ecosystem>/…` の 2 つ目の成分)・変わってよいファイル (パスの最後の名前)・公開日時を読むレジストリ:
  *   | ecosystem      | ファイル                                                                                   | レジストリ                                   |
  *   | npm_and_yarn   | package.json package-lock.json npm-shrinkwrap.json yarn.lock pnpm-lock.yaml pnpm-workspace.yaml | registry.npmjs.org                       |
@@ -72,7 +84,7 @@
  *     - AUTOMERGE_EXCLUDE: 自動 merge しない依存の名前 (commit message の dependency-name と完全一致)。1 行 1 件。0 件でよい。
  *   - DEPENDABOT_AUTOMERGE_TEST_ORIGIN (test 用。製品では設定しない): 設定すると、`https://<host>/<path>` の代わりに `<この値>/<host>/<path>` へ問い合わせる (scripts/test-dependabot-automerge.ts の偽のサーバー)。
  *   - 相手は github.com の API (GitHub Enterprise Server は対象外)。API の版は 2022-11-28。
- *   - HTTP の応答: 200 だけを成功とする。redirect は追わない (token を別のホストへ運ばない)。レジストリと他のリポの releases の 404・3xx は「確かめられない」(見送り)。それ以外は失敗。再試行しない (次の起動が拾う)。
+ *   - HTTP の応答: 200 だけを成功とする (workflow_dispatch の起動は 200 と 204)。redirect は追わない (token を別のホストへ運ばない)。レジストリと他のリポの releases の 404・3xx は「確かめられない」(見送り)。workflow_dispatch の起動の 422 は「CI が始まっていない」。それ以外は失敗。再試行しない (次の起動が拾う)。
  *   - 一覧は 100 件ずつ 30 ページまで。超えれば失敗 (Docker Hub の tag は見送り)。
  *   - mergeable が null (GitHub が計算中) なら 2 秒おきに 5 回まで読み直し、null のままなら見送る。
  *   - 時刻は起動時の `Date.now()` の 1 回。
@@ -84,10 +96,17 @@
  *   - commit message の形、committer が web-flow であること、ブランチ名の ecosystem、docker の依存の名前がホストを持たないこと: ikeyan の各リポの Dependabot の PR の実物。
  *   - Dependabot の deno が引くのは JSR と npm だけ: docs の Dependabot supported ecosystems。
  *   - 各 API に要る権限: docs の Permissions required for GitHub Apps。
+ *   - workflow_dispatch の API: github/rest-api-description の api.github.com.2022-11-28.yaml (2026-12-11 の main)。return_run_details が true なら 200 で workflow_run_id・run_url・html_url を返し、false なら 204。
+ *     起動を拒む応答は 422 (2026-12-11 に ikeyan/agent-files で測った。workflow_dispatch の起動が無い workflow は "Workflow does not have 'workflow_dispatch' trigger"、無いブランチは "No ref found for: …")。
  *   - レジストリの応答の形と、Docker Hub の一覧が新しい順であること: 実物の応答 (is-odd、plasma-wiki、@std/yaml、library/alpine と library/node、actions/checkout の releases)。
  *
- * 出力: PR ごとの結果 (merge した・見送りと理由・失敗) を標準出力と GITHUB_STEP_SUMMARY に書く。Dependabot のものでない PR は数だけ書く。
- * 終了コード: 0 = 全部の PR を判定できた (見送りを含む)。1 = どれかの PR の判定か merge が失敗した (残りの PR は続ける) か、PR の一覧が取れない。2 = 引数か環境変数の誤り。
+ * 出力: 標準出力と GITHUB_STEP_SUMMARY に書く。
+ *   - PR ごとの結果 (merge した・見送りと理由・失敗)。Dependabot のものでない PR は数だけ書く。
+ *   - merge の後の CI (起こした run・CI が始まっていない理由・失敗)。merge が無ければ、起こさないこと。
+ * 終了コード:
+ *   - 0 = 全部の PR を判定でき (見送りを含む)、merge の後の CI の起動に失敗が無い (CI が始まっていないものを含む)。
+ *   - 1 = どれかの PR の判定か merge が失敗した (残りの PR は続ける)、PR の一覧が取れない、CI の起動が 422 以外で失敗した (残りの起動は続ける)、のどれか。
+ *   - 2 = 引数か環境変数の誤り。
  */
 import { parse as parseYaml } from "@std/yaml";
 
@@ -152,7 +171,7 @@ class HttpError extends Error {}
 const code = (s: unknown) => `\`${String(s).replace(/[`\r\n|]/g, "?").slice(0, 200)}\``;
 
 /** 200 なら JSON、404・3xx なら undefined。それ以外は HttpError。 */
-async function request(host: Host, path: string, method: "GET" | "PUT" = "GET", body?: unknown): Promise<{ status: number; json: unknown }> {
+async function request(host: Host, path: string, method: "GET" | "PUT" | "POST" = "GET", body?: unknown): Promise<{ status: number; json: unknown }> {
   const url = cfg.testOrigin === undefined ? `https://${hosts[host]}${path}` : `${cfg.testOrigin}/${hosts[host]}${path}`;
   const headers: Record<string, string> = { Accept: "application/json" };
   if (host === "github") {
@@ -636,7 +655,10 @@ async function evaluate(pr: Json): Promise<string[]> {
 
   const path = `/repos/${cfg.repo}/pulls/${n}/merge`;
   const { status, json } = await request("github", path, "PUT", { merge_method: "squash", sha });
-  if (status === 200 && (json as Json)?.merged === true) return [];
+  if (status === 200 && (json as Json)?.merged === true) {
+    landed.add(fresh.base?.ref);
+    return [];
+  }
   // 405: merge できない状態。409: head が渡した sha と違う。422: 検証の失敗。
   if ([405, 409, 422].includes(status)) return [`changed: GitHub が merge を拒んだ (${status} ${code((json as Json)?.message)})`];
   throw new HttpError(`PUT ${path}: ${status} ${JSON.stringify(json).slice(0, 200)}`);
@@ -644,6 +666,49 @@ async function evaluate(pr: Json): Promise<string[]> {
 
 const out: string[] = [`### Dependabot の PR の自動 merge (${cfg.repo})`, ""];
 let failed = false;
+/** merge した PR の base のブランチ。 */
+const landed = new Set<string>();
+
+/** 先頭の「merge の後の CI」。サマリーの行を out に足す。 */
+async function startCi() {
+  out.push("", "#### merge の後の CI", "");
+  if (!landed.size) {
+    out.push("merge した PR が無いので、CI は起こさない。");
+    return;
+  }
+  let workflows: Json[];
+  try {
+    workflows = await repoPages("/actions/workflows", (b) => b.workflows);
+  } catch (e) {
+    if (!(e instanceof Error)) throw e;
+    failed = true;
+    out.push(`- 失敗: workflow の一覧が取れない: ${code(e.message)}`);
+    return;
+  }
+  for (const branch of [...landed].sort()) {
+    for (const name of cfg.required) {
+      const head = `- ${code(name)} を ${code(branch)} で`;
+      const ids = workflows.filter((w) => w?.name === name && w.state === "active").map((w) => w.id);
+      if (!ids.length) out.push(`${head}: CI が始まっていない: その名前の active な workflow が無い`);
+      for (const id of ids) {
+        try {
+          if (!Number.isSafeInteger(id)) throw new HttpError("workflow の id が読めない");
+          const path = `/repos/${cfg.repo}/actions/workflows/${id}/dispatches`;
+          const { status, json } = await request("github", path, "POST", { ref: branch, return_run_details: true });
+          const url = (json as Json)?.html_url;
+          if (status === 200 || status === 204) out.push(`${head}: 起こした (${typeof url === "string" && /^https:\/\/[^\s()<>]+$/.test(url) ? url : "run の URL は返らなかった"})`);
+          else if (status === 422) out.push(`${head}: CI が始まっていない: GitHub が起動を拒んだ (${code((json as Json)?.message)})`);
+          else throw new HttpError(`POST ${path}: ${status} ${JSON.stringify(json).slice(0, 200)}`);
+        } catch (e) {
+          if (!(e instanceof Error)) throw e;
+          failed = true;
+          out.push(`${head}: 失敗: ${code(e.message)}`);
+        }
+      }
+    }
+  }
+}
+
 try {
   const prs = await repoPages("/pulls?state=open");
   const mine = prs.filter((p) => p?.user?.login === bot && p.user.type === "Bot");
@@ -664,6 +729,7 @@ try {
   failed = true;
   out.push(`PR の一覧が取れない: ${code(e.message)}`);
 }
+await startCi();
 const text = out.join("\n") + "\n";
 console.log(text);
 await Deno.writeTextFile(cfg.summary, text, { append: true });

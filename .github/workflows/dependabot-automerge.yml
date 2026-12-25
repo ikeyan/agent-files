@@ -10,10 +10,13 @@
 # 判定は毎回、open な Dependabot の PR の全部に対して行う (起動の種類で対象を変えない)。
 #
 # PR のコードは checkout も実行もしない。checkout するのはこの workflow を定義したリポのこの commit (job.workflow_repository・job.workflow_sha) で、PR の内容は API の応答として読む。
-# 権限: 書くのは contents (merge) だけ。読むのは pull-requests (一覧・コミット・差分)・checks (check run)・statuses (commit status)・actions (workflow run)。API ごとに要る権限は docs の Permissions required for GitHub Apps。
+# 権限: 書くのは contents (merge) と actions (merge の後の CI の workflow_dispatch)。読むのは pull-requests (一覧・コミット・差分)・checks (check run)・statuses (commit status)・actions (workflow run・workflow の一覧)。API ごとに要る権限は docs の Permissions required for GitHub Apps。
 # check の成功は main.ts が自分で確かめてから merge する。branch protection・ruleset・GitHub の auto-merge を持たないリポ (無料プランの非公開リポ) でも同じ条件で動く。
 #
-# GITHUB_TOKEN で merge した push は、既定ブランチの workflow (push の CI・デプロイ) を起こさない (docs: Triggering a workflow の "events triggered by the GITHUB_TOKEN will not create a new workflow run")。merge の後に既定ブランチで走らせたいものがあるリポは、この workflow でなく GitHub App の token で merge する仕組みが要る。
+# GITHUB_TOKEN で merge した push は、既定ブランチの workflow (push の CI・デプロイ) を起こさない (docs: Triggering a workflow の "events triggered by the GITHUB_TOKEN will not create a new workflow run")。
+# - 例外の workflow_dispatch で、merge の後に required-workflows を起こし直す (main.ts の先頭の「merge の後の CI」)。それには、その workflow が `workflow_dispatch` の起動を持つこと。持たなければ merge は止めず、サマリーに CI が始まっていないと書く。
+# - 起こした run の event は workflow_dispatch なので、`github.event_name == 'push'` の条件の job・step は動かない。
+# - push で起きる他の workflow (デプロイなど) は起こさない。それがあるリポは、この workflow でなく GitHub App の token で merge する仕組みが要る。
 # CI が PR で走らないリポでは使わない (必須の workflow の run が head に現れず、全部の PR が見送りになる)。
 name: dependabot-automerge
 
@@ -21,7 +24,7 @@ on:
   workflow_call:
     inputs:
       required-workflows:
-        description: PR で走る CI の workflow の名前 (workflow の `name:`)。1 行 1 件、1 件以上。全部が head の commit で成功していること。
+        description: PR で走る CI の workflow の名前 (workflow の `name:`)。1 行 1 件、1 件以上。全部が head の commit で成功していること。merge の後に、merge 先のブランチでこれを workflow_dispatch で起こす。
         required: true
         type: string
       cooldown-days:
@@ -51,7 +54,7 @@ jobs:
       pull-requests: read
       checks: read
       statuses: read
-      actions: read
+      actions: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
