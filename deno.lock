@@ -5,7 +5,7 @@
     "npm:ajv@8.17.1": "8.17.1",
     "npm:fast-check@4.11.1": "4.11.1",
     "npm:github-slugger@2.0.0": "2.0.0",
-    "npm:markdown-it@15.0.2": "15.0.2"
+    "npm:markdown-it@15.1.0": "15.1.0"
   },
   "jsr": {
     "@std/yaml@1.3.0": {
@@ -22,8 +22,8 @@
         "require-from-string"
       ]
     },
-    "argparse@3.0.2": {
-      "integrity": "sha512-mFdDM6WqWKraGLsVb+C9CahPnzTXOefAOLq3jYcca2YZ8bEWpr++Tzj+zSaKW9+X9L5uSxcm1AZ3Y6aZJ09OhQ=="
+    "argparse@3.0.5": {
+      "integrity": "sha512-U1dXhyJkpza1NJXMyVfCTWtELao3TFxb8BW060AdsHFNCOtfRxPCCB9vQTthvAJJv7WdSX1wFBc6r4/y/zeiyw=="
     },
     "entities@8.1.0": {
       "integrity": "sha512-kxL7msIffSuh9aaFAMD7rxAIuTRMAHMeBtgHW2yUdWw732ZNh4MehkF2gdjvtdmikkaIP9bFDDJOPlsvm7avrA=="
@@ -46,14 +46,14 @@
     "json-schema-traverse@1.0.0": {
       "integrity": "sha512-NM8/P9n3XjXhIZn1lLhkFaACTOURQXjWhV4BA/RnOv8xvgqtqpAX9IO4mRQxSx1Rlo4tqzeqb0sOlruaOy3dug=="
     },
-    "linkify-it@6.1.0": {
-      "integrity": "sha512-wJ/TwpSDTLepCrQoYWYIExIKg5Zchex2Nn5yk2mFnB+6PtdkHtyLx742md9csRjjOnGkKIS/RrbY7l8D6gT9Vw==",
+    "linkify-it@6.1.2": {
+      "integrity": "sha512-cSnsAHdN6l53Dnq8OWZhivjOtShE/c39QDt891RYmA8KLN9Wt8szHE63V8Z7b2tTADnFnp5/i/Y07DHRzEUnTQ==",
       "dependencies": [
         "uc.micro"
       ]
     },
-    "markdown-it@15.0.2": {
-      "integrity": "sha512-q4IGxMv56jCqT4OCRCADBoDP3LO4MhmTXjFbphHPXs4g3j9Xg5RDnxqN8IF/3vIWEU+VCnUq+7JUg/cfy2E6Qw==",
+    "markdown-it@15.1.0": {
+      "integrity": "sha512-E6taz2PK9J4gjjLUWLEbUO3l6wnlxUMY4rD221N9SQgusthhVyumVewMFdH+qSnIvD6y4Gq5pcEpIhUCeVnsCQ==",
       "dependencies": [
         "argparse",
         "entities",
@@ -207,7 +207,7 @@
       "npm:ajv@8.17.1",
       "npm:fast-check@4.11.1",
       "npm:github-slugger@2.0.0",
-      "npm:markdown-it@15.0.2"
+      "npm:markdown-it@15.1.0"
     ]
   }
 }
