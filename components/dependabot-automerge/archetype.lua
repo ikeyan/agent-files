@@ -1,5 +1,5 @@
 -- 問い (下流の .agent-sync/answers.yaml が答える。既定値は持たない):
---   dependabot_automerge_ci_workflows   PR で走る CI の workflow の名前の列 (1 件以上)。workflow_run の起動と、必須の workflow の両方に使う。
+--   dependabot_automerge_ci_workflows   PR で走る CI の workflow の名前の列 (1 件以上)。workflow_run の起動と、必須の workflow と、merge の後に workflow_dispatch で起こし直す workflow に使う。
 --   dependabot_automerge_cooldown_days  cooldown の日数 (1〜3650 の整数)。
 --   dependabot_automerge_exclude        自動 merge しない依存の名前の列 (0 件でよい)。
 -- agent_sync_sha は sync.sh が渡す (上流を固定した sha)。呼び出す再利用ワークフローを同じ sha で固定する。
